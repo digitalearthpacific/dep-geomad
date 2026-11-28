@@ -14,15 +14,13 @@ RUN rm -f /etc/apt/sources.list.d/apache-arrow.sources \
     # odc-algo now requires rust
     rustc \
     cargo \
-    && apt-get autoclean \
-    && apt-get autoremove \
-    && rm -rf /var/lib/{apt,dpkg,cache,log}
+    && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install --upgrade pip setuptools wheel
-ADD requirements.txt /tmp/requirements.txt
-RUN pip3 install -r /tmp/requirements.txt
+RUN pip3 install --no-cache-dir --upgrade pip setuptools wheel
+COPY requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
 
-ADD . /code
+COPY . /code
 
 WORKDIR /code
 
