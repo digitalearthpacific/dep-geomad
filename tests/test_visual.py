@@ -51,14 +51,27 @@ def test_visual_off_by_default(geomad):
     assert "visual" not in out
 
 
-def test_visual_respects_scale_offset(geomad):
-    scaled = geomad.copy()
-    for v in ["red", "green", "blue"]:
-        scaled[v] = (scaled[v] * 1e-4).astype("float32")
-        scaled[v].attrs["nodata"] = float("nan")
-    scaled["red"].values[0, 0] = np.nan
+def test_visual_ignores_scale_offset(geomad):
+    # --scale/--offset only set metadata; the bands are still digital numbers,
+    # so the stretch must stay 0-3000 (not 0-0.3, which made everything 255)
     out = GeoMADPostProcessor(
         vars=["red", "green", "blue"], scale=1e-4, offset=0, visual=True
-    ).process(scaled)
-    assert abs(int(out["visual"].values[5, 5, 0]) - 128) <= 1
-    assert out["visual"].values[0, 0, 3] == 0
+    ).process(geomad)
+    v = out["visual"].values
+    assert abs(int(v[5, 5, 0]) - 128) <= 1  # red 1500
+    assert v[5, 5, 1] == 255 and v[5, 5, 2] == 255  # green 3000, blue 6000
+    assert v[0, 0, 3] == 0 and v[5, 5, 3] == 255
+
+
+def test_visual_min_and_max(geomad):
+    # stretch 1000-2000: red 1500 is mid, green 3000 and blue 6000 saturate
+    out = GeoMADPostProcessor(
+        vars=["red", "green", "blue"],
+        visual=True,
+        visual_min_dn=1000,
+        visual_max_dn=2000,
+    ).process(geomad)
+    v = out["visual"].values
+    assert abs(int(v[5, 5, 0]) - 128) <= 1
+    assert v[5, 5, 1] == 255 and v[5, 5, 2] == 255
+    assert v[0, 0, 3] == 0

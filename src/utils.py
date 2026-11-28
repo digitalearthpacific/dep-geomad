@@ -187,18 +187,18 @@ class GeoMADPostProcessor(Processor):
         scale: float | None = None,
         offset: float | None = None,
         visual: bool = False,
+        visual_min_dn: float = 0,
         visual_max_dn: float = 3000,
     ):
         self._vars = [v for v in vars if v not in drop_vars]
         self._scale = scale
         self._offset = offset
         self._visual = visual
-        # Stretch the true colour image from 0 to visual_max_dn in the units of
-        # the input data, converted to output units if scale/offset are set.
-        _scale = 1 if scale is None else scale
-        _offset = 0 if offset is None else offset
-        self._visual_vmin = _offset
-        self._visual_vmax = visual_max_dn * _scale + _offset
+        # Stretch the true colour image from visual_min_dn to visual_max_dn. The
+        # bands are stored as digital numbers; scale/offset are only metadata, so
+        # they don't change the stretch.
+        self._visual_vmin = visual_min_dn
+        self._visual_vmax = visual_max_dn
 
     def process(self, xr: Dataset):
         if len(self._vars) != 0:
