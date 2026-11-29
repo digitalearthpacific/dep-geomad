@@ -38,6 +38,20 @@ S2_BANDS = [
     "swir22",
 ]
 
+# Static processing extension fields for the Sentinel-2 product (written to
+# every STAC Item as processing:<key>). {collection} is filled in at run time.
+S2_PROCESSING = {
+    "facility": "Digital Earth Pacific",
+    "lineage": (
+        "Geometric median and median absolute deviations (GeoMAD) of Sentinel-2 "
+        "Level-2A surface reflectance from Element 84 Earth Search ({collection}). "
+        "Pixels flagged by the scene classification (SCL) as saturated or "
+        "defective, or as medium or high probability cloud, are masked before "
+        "the composite is computed; the cloud mask is cleaned with morphological "
+        "opening, closing and dilation (3 pixels)."
+    ),
+}
+
 LANDSAT_BANDS = ["qa_pixel", "red", "green", "blue", "nir08", "swir16", "swir22"]
 
 
@@ -133,6 +147,7 @@ def main(
         raise typer.Exit()
 
     search_kwargs = {}
+    processing = None
     load_kwargs = {}
     processor_args = {}
     drop_vars = []
@@ -174,6 +189,9 @@ def main(
             collection = "sentinel-2-c1-l2a"
 
         log.info(f"Using collection {collection}")
+        processing = {
+            k: v.format(collection=collection) for k, v in S2_PROCESSING.items()
+        }
 
         ProcessorClass = GeoMADSentinel2Processor
         chunks = dict(time=1, x=xy_chunk_size, y=xy_chunk_size)
@@ -247,7 +265,10 @@ def main(
 
     # STAC making thing
     stac_creator = StacCreator(
-        itempath=itempath, with_raster=True, asset_overrides=asset_overrides
+        itempath=itempath,
+        with_raster=True,
+        asset_overrides=asset_overrides,
+        processing=processing,
     )
 
     post_processor = GeoMADPostProcessor(
