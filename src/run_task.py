@@ -82,6 +82,15 @@ def main(
     n_workers: int = 2,
     threads_per_worker: int = 32,
     xy_chunk_size: int = 3201,
+    load_chunk_size: Annotated[
+        int | None,
+        typer.Option(
+            help=(
+                "Spatial chunk size for loading. Larger chunks mean far fewer S3 "
+                "reads. Defaults to --xy-chunk-size."
+            )
+        ),
+    ] = None,
     geomad_threads: int = 10,
     decimated: bool = False,
     all_bands: Annotated[bool, typer.Option()] = True,
@@ -113,6 +122,8 @@ def main(
     else:
         log.info("Running at 30 m")
         grid = PACIFIC_GRID_30
+
+    load_chunk_size = load_chunk_size or xy_chunk_size
 
     tile_index = tuple(int(i) for i in tile_id.split(","))
     geobox = grid.tile_geobox(tile_index)
@@ -194,7 +205,7 @@ def main(
         }
 
         ProcessorClass = GeoMADSentinel2Processor
-        chunks = dict(time=1, x=xy_chunk_size, y=xy_chunk_size)
+        chunks = dict(time=1, x=load_chunk_size, y=load_chunk_size)
         drop_vars = ["scl"]
     elif base_product == "s1":
         log.info("Configuring Sentinel-1 process")
@@ -217,7 +228,7 @@ def main(
         load_kwargs = {"patch_url": sign_url}
 
         ProcessorClass = GeoMADSentinel1Processor
-        chunks = dict(time=1, x=xy_chunk_size, y=xy_chunk_size)
+        chunks = dict(time=1, x=load_chunk_size, y=load_chunk_size)
     else:
         raise Exception(f"Base product {base_product} not supported")
 
