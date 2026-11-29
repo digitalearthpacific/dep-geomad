@@ -153,11 +153,11 @@
 
 <dialog id="dlg">
   <form method="dialog" id="dlgForm">
-    <h2>Open a bucket path</h2>
-    <p>Lists the path with the public S3 API, reads every STAC item found, and maps each item's RGB <span class="mono">visual</span> asset.</p>
+    <h2>Open a bucket path or a stac-geoparquet file</h2>
+    <p>A folder is listed with the public S3 API for STAC item JSON; a <span class="mono">.parquet</span> file is read as stac-geoparquet. Each item's RGB <span class="mono">visual</span> asset is mapped.</p>
     <div class="field">
       <input id="pathInput" class="mono" spellcheck="false" autocomplete="off"
-             placeholder="s3://bucket/prefix/  or  https://bucket.s3.region.amazonaws.com/prefix/" required>
+             placeholder="s3://bucket/prefix/  or  s3://bucket/items.parquet  (https:// works too)" required>
       <button class="btn primary" id="go" value="go">Browse</button>
     </div>
     <div class="examples" id="examples"></div>
@@ -173,12 +173,14 @@ import { GeoJsonLayer } from "https://esm.sh/@deck.gl/layers@9.4.2";
 import { COGLayer, COGSource } from "https://esm.sh/@developmentseed/deck.gl-geotiff@0.10.0";
 import { DecoderPool } from "https://esm.sh/@developmentseed/geotiff@0.10.0";
 import { parseWkt, epsgResolver as defaultEpsgResolver } from "https://esm.sh/@developmentseed/proj@0.10.0";
+import { asyncBufferFromUrl, parquetReadObjects } from "https://esm.sh/hyparquet@1.33.2";
+import { compressors } from "https://esm.sh/hyparquet-compressors@1.1.3";
 
 // ---------------------------------------------------------------- config
 const DEFAULT_PATH = "s3://dep-public-staging/dep_s2_geomad/1-0-0b1/";
 const EXAMPLES = [
   "s3://dep-public-staging/dep_s2_geomad/1-0-0b1/",
-  "s3://dep-public-staging/dep_s2_geomad/1-0-0-ua/",
+  "s3://dep-public-staging/dep_s2_geomad/1-0-0-gptest/dep_s2_geomad_1-0-0-gptest_items.parquet",
   "s3://dep-public-data/dep_s2_geomad/",
 ];
 const WMTS_TILES = "https://ows.prod.digitalearthpacific.io/wmts?service=WMTS&request=GetTile&version=1.0.0" +
@@ -281,6 +283,23 @@ async function listStacItems(loc, onPage) {
     onPage?.(++pages, keys.length);
   } while (token);
   return keys;
+}
+
+/** A STAC item, from JSON or a stac-geoparquet row, as the map's item. */
+function toMapItem(item, baseUrl) {
+  const asset = pickRgbAsset(item);
+  const geometry = unwrapGeometry(item.geometry);
+  if (!geometry) throw new Error("no geometry");
+  const bounds = lonLatBounds(geometry);
+  const p = item.properties || item;  // stac-geoparquet keeps properties at the top level
+  const dt = p.datetime || p.start_datetime || "";
+  return {
+    id: item.id, geometry, bounds, url: baseUrl, visible: true,
+    href: asset ? new URL(asset.href, baseUrl).href : null,
+    cx: (bounds[0] + bounds[2]) / 2, cy: (bounds[1] + bounds[3]) / 2,
+    datetime: dt instanceof Date ? dt.toISOString() : String(dt),
+    count: item.assets?.count?.["raster:bands"]?.[0]?.statistics?.mean?.toFixed?.(1) ?? null,
+  };
 }
 
 /** Longitudes for the Pacific: keep values continuous across 180° by using 0–360. */
@@ -446,6 +465,12 @@ $("tFoot").addEventListener("change", (e) => { state.showFoot = e.target.checked
 $("opacity").addEventListener("input", (e) => { state.opacity = +e.target.value; render(); });
 
 // ---------------------------------------------------------------- load
+function fitAll(duration) {
+  const all = state.items.reduce((a, i) => [Math.min(a[0], i.bounds[0]), Math.min(a[1], i.bounds[1]), Math.max(a[2], i.bounds[2]), Math.max(a[3], i.bounds[3])], [Infinity, Infinity, -Infinity, -Infinity]);
+  // Longitudes are 0–360, so this frames the Pacific without jumping the dateline.
+  if (isFinite(all[0])) map.fitBounds([[all[0], all[1]], [all[2], all[3]]], { padding: { top: 60, bottom: 60, left: 400, right: 60 }, duration, maxZoom: 10 });
+}
+
 async function load(input) {
   const token = ++state.loadToken;
   sources.clear(); openQueue = []; state.items = []; state.byId.clear(); state.visibleIds = new Set(); state.activeId = null;
@@ -458,6 +483,18 @@ async function load(input) {
   const url = new URL(location.href); url.searchParams.set("path", `s3://${loc.bucket}/${loc.prefix}`); url.searchParams.set("region", loc.region);
   history.replaceState(null, "", url);
   try {
+    if (/\.parquet$/i.test(loc.prefix)) {
+      const url = `${endpoint(loc)}/${loc.prefix.split("/").map(encodeURIComponent).join("/")}`;
+      setStatus("Reading stac-geoparquet…"); setBar(0.3);
+      const rows = await parquetReadObjects({ file: await asyncBufferFromUrl({ url }), compressors });
+      if (token !== state.loadToken) return;
+      let failed = 0;
+      for (const row of rows) {
+        try { const it = toMapItem(row, url); state.items.push(it); state.byId.set(it.id, it); }
+        catch (e) { failed++; console.warn("[browser] row skipped", row?.id, e); }
+      }
+      return finishLoad(token, failed);
+    }
     setStatus("Listing objects…");
     const keys = await listStacItems(loc, (pages, n) => { if (token === state.loadToken) setStatus(`Listing objects… page ${pages}, ${n} STAC items so far`); });
     if (token !== state.loadToken) return;
@@ -465,11 +502,6 @@ async function load(input) {
     setStatus(`Reading ${keys.length} STAC items…`);
     let done = 0, failed = 0, fitted = false;
     const base = endpoint(loc), mirrors = itemMirrors(loc);
-    const fitAll = (duration) => {
-      const all = state.items.reduce((a, i) => [Math.min(a[0], i.bounds[0]), Math.min(a[1], i.bounds[1]), Math.max(a[2], i.bounds[2]), Math.max(a[3], i.bounds[3])], [Infinity, Infinity, -Infinity, -Infinity]);
-      // Longitudes are 0–360, so this frames the Pacific without jumping the dateline.
-      if (isFinite(all[0])) map.fitBounds([[all[0], all[1]], [all[2], all[3]]], { padding: { top: 60, bottom: 60, left: 400, right: 60 }, duration, maxZoom: 10 });
-    };
     await pool(keys, ITEM_CONCURRENCY, async (key, k) => {
       if (token !== state.loadToken) return;
       const path = key.split("/").map(encodeURIComponent).join("/");
@@ -481,17 +513,7 @@ async function load(input) {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const item = await res.json();
         if (item.type !== "Feature") throw new Error("not a STAC item");
-        const asset = pickRgbAsset(item);
-        const href = asset ? new URL(asset.href, itemUrl).href : null;
-        const geometry = unwrapGeometry(item.geometry);
-        const bounds = geometry ? lonLatBounds(geometry) : null;
-        if (!bounds) throw new Error("no geometry");
-        const it = {
-          id: item.id, href, geometry, bounds, url: itemUrl, visible: true,
-          cx: (bounds[0] + bounds[2]) / 2, cy: (bounds[1] + bounds[3]) / 2,
-          datetime: item.properties?.datetime || item.properties?.start_datetime || "",
-          count: item.assets?.count?.["raster:bands"]?.[0]?.statistics?.mean?.toFixed?.(1) ?? null,
-        };
+        const it = toMapItem(item, itemUrl);
         if (token !== state.loadToken) return;
         state.items.push(it); state.byId.set(it.id, it);
       } catch (e) { failed++; console.warn("[browser] item failed", itemUrl, e); }
@@ -505,6 +527,16 @@ async function load(input) {
       }
     });
     if (token !== state.loadToken) return;
+    finishLoad(token, failed);
+  } catch (e) {
+    if (token === state.loadToken) { setStatus(e.message || String(e), true); console.error(e); }
+  }
+}
+
+function finishLoad(token, failed) {
+    if (token !== state.loadToken) return;
+    setBar(1);
+    $("sItems").textContent = state.items.length;
     state.items.sort((a, b) => a.id.localeCompare(b.id));
     const years = [...new Set(state.items.map((i) => (i.datetime || "").slice(0, 4)).filter(Boolean))].sort();
     $("sYears").textContent = years.length ? (years.length > 1 ? `${years[0]}–${years.at(-1).slice(2)}` : years[0]) : "–";
@@ -513,9 +545,6 @@ async function load(input) {
     setStatus(`${state.items.length} items${failed ? `, ${failed} unreadable` : ""}${noImg ? `, ${noImg} without an RGB asset` : ""}. Click a tile to zoom.`, failed > 0 && !state.items.length);
     fitAll(1200);
     updateVisible();
-  } catch (e) {
-    if (token === state.loadToken) { setStatus(e.message || String(e), true); console.error(e); }
-  }
 }
 
 // ---------------------------------------------------------------- dialog
