@@ -90,6 +90,15 @@ def main(
             )
         ),
     ] = None,
+    load_time_chunk: Annotated[
+        int,
+        typer.Option(
+            help=(
+                "Time chunk size for loading. 1 loads each date as its own task; "
+                "-1 loads all dates of a band and block in one task."
+            )
+        ),
+    ] = 1,
     geomad_threads: int = 10,
     decimated: bool = False,
     all_bands: Annotated[bool, typer.Option()] = True,
@@ -213,7 +222,7 @@ def main(
         }
 
         ProcessorClass = GeoMADSentinel2Processor
-        chunks = dict(time=1, x=load_chunk_size, y=load_chunk_size)
+        chunks = dict(time=load_time_chunk, x=load_chunk_size, y=load_chunk_size)
         drop_vars = ["scl"]
     elif base_product == "s1":
         log.info("Configuring Sentinel-1 process")
@@ -236,7 +245,7 @@ def main(
         load_kwargs = {"patch_url": sign_url}
 
         ProcessorClass = GeoMADSentinel1Processor
-        chunks = dict(time=1, x=load_chunk_size, y=load_chunk_size)
+        chunks = dict(time=load_time_chunk, x=load_chunk_size, y=load_chunk_size)
     else:
         raise Exception(f"Base product {base_product} not supported")
 
