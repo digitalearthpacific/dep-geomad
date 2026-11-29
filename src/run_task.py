@@ -98,6 +98,15 @@ def main(
             )
         ),
     ] = None,
+    frisky: Annotated[
+        bool,
+        typer.Option(
+            help=(
+                "Run on the Frisky scheduler (getfrisky.dev). Telemetry can be "
+                "inspected with `frisky observe overview <dashboard url>`."
+            )
+        ),
+    ] = False,
     s2_old_filter: Annotated[bool, typer.Option()] = False,
     use_collection_one: Annotated[bool, typer.Option()] = False,
     only_tier_one: Annotated[bool, typer.Option()] = True,
@@ -283,7 +292,12 @@ def main(
             n_workers=n_workers,
             threads_per_worker=threads_per_worker,
             memory_limit=memory_limit,
-        ):
+        ) as client:
+            if frisky:
+                from frisky import hijack
+
+                client = hijack(client)
+                log.info(f"Using Frisky, dashboard at {client.dashboard_link}")
             log.info(
                 (
                     f"Started dask client with {n_workers} workers "
