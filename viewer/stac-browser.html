@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GeoMAD Browser</title>
+<meta name="description" content="Browse STAC items in a public S3 bucket and view their RGB (visual) COGs on a map." />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<link href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" rel="stylesheet" />
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: rgba(13, 19, 33, 0.78);
+    --panel-solid: #0d1321;
+    --line: rgba(148, 163, 184, 0.16);
+    --line-strong: rgba(148, 163, 184, 0.3);
+    --text: #e6edf7;
+    --muted: #8b98ad;
+    --accent: #2dd4bf;
+    --accent-2: #38bdf8;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --radius: 14px;
+    --shadow: 0 18px 50px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.45 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+  #map { position: fixed; inset: 0; }
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  /* Side panel */
+  #panel { position: fixed; top: 16px; left: 16px; bottom: 16px; width: 360px; max-width: calc(100vw - 32px);
+    display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%); overflow: hidden; z-index: 2; transition: transform .35s ease, opacity .35s ease; }
+  #panel.hidden { transform: translateX(-24px); opacity: 0; pointer-events: none; }
+  .brand { display: flex; align-items: center; gap: 12px; padding: 18px 18px 14px; border-bottom: 1px solid var(--line); }
+  .logo { width: 34px; height: 34px; border-radius: 10px; flex: none;
+    background: conic-gradient(from 200deg, #2dd4bf, #38bdf8, #818cf8, #2dd4bf); box-shadow: 0 0 22px rgba(45, 212, 191, .45); position: relative; }
+  .logo::after { content: ""; position: absolute; inset: 7px; border-radius: 6px; background: var(--panel-solid); box-shadow: inset 0 0 0 2px rgba(255,255,255,.08); }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: .2px; }
+  .brand p { margin: 1px 0 0; color: var(--muted); font-size: 12px; }
+  .section { padding: 14px 18px; border-bottom: 1px solid var(--line); }
+  .label { color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .path { font-size: 12px; color: var(--text); background: rgba(255,255,255,.04); border: 1px solid var(--line); border-radius: 9px;
+    padding: 8px 10px; word-break: break-all; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+  .stat { background: rgba(255,255,255,.035); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  .stat b { display: block; font-size: 18px; font-weight: 700; }
+  .stat span { color: var(--muted); font-size: 11px; }
+  .progress { height: 4px; background: rgba(255,255,255,.07); border-radius: 99px; overflow: hidden; margin-top: 10px; }
+  .progress > i { display: block; height: 100%; width: 0; border-radius: 99px; transition: width .25s ease;
+    background: linear-gradient(90deg, var(--accent), var(--accent-2)); box-shadow: 0 0 12px rgba(56, 189, 248, .7); }
+  .status { color: var(--muted); font-size: 12px; margin-top: 8px; min-height: 18px; }
+  .status.err { color: var(--bad); }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+  .row > label:first-child { flex: 1; color: var(--text); font-size: 13px; }
+  input[type=range] { width: 140px; accent-color: var(--accent); }
+  .switch { position: relative; width: 36px; height: 20px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span { position: absolute; inset: 0; background: rgba(255,255,255,.12); border-radius: 99px; cursor: pointer; transition: .2s; }
+  .switch span::before { content: ""; position: absolute; width: 14px; height: 14px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: .2s; }
+  .switch input:checked + span { background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+  .switch input:checked + span::before { transform: translateX(16px); }
+  #search { width: 100%; background: rgba(255,255,255,.05); border: 1px solid var(--line); color: var(--text);
+    border-radius: 9px; padding: 8px 10px; font: inherit; font-size: 13px; outline: none; }
+  #search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(45,212,191,.15); }
+  #list { flex: 1; overflow: auto; padding: 6px 10px 12px; }
+  .item { display: flex; align-items: center; gap: 10px; padding: 8px 8px; border-radius: 9px; cursor: pointer; border: 1px solid transparent; }
+  .item:hover, .item.active { background: rgba(45,212,191,.08); border-color: rgba(45,212,191,.25); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); flex: none; }
+  .dot.loaded { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .dot.noimg { background: var(--warn); }
+  .dot.err { background: var(--bad); }
+  .item .name { font-size: 12.5px; }
+  .item .sub { color: var(--muted); font-size: 11px; }
+  .empty { color: var(--muted); font-size: 12px; padding: 12px 8px; }
+  button { font: inherit; cursor: pointer; }
+  .btn { border: 1px solid var(--line-strong); background: rgba(255,255,255,.05); color: var(--text);
+    border-radius: 9px; padding: 7px 12px; font-size: 12.5px; font-weight: 600; transition: .15s; }
+  .btn:hover { border-color: var(--accent); color: #fff; }
+  .btn.primary { border: 0; color: #04121a; background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    box-shadow: 0 6px 20px rgba(45, 212, 191, .3); }
+  .btn.primary:hover { filter: brightness(1.08); color: #04121a; }
+  .btn:disabled { opacity: .5; cursor: progress; }
+  #hint { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 2;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 99px; padding: 8px 16px;
+    color: var(--muted); font-size: 12.5px; box-shadow: var(--shadow); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    transition: opacity .3s; pointer-events: none; }
+  #hint.off { opacity: 0; }
+  #tooltip { position: fixed; z-index: 3; pointer-events: none; background: rgba(8, 12, 22, .92); border: 1px solid var(--line-strong);
+    border-radius: 10px; padding: 8px 10px; font-size: 12px; box-shadow: var(--shadow); display: none; max-width: 300px; }
+  #tooltip b { color: var(--accent); }
+
+  /* Dialog */
+  dialog { border: 1px solid var(--line-strong); border-radius: 18px; padding: 0; width: min(620px, calc(100vw - 32px));
+    background: rgba(12, 18, 31, .92); color: var(--text); box-shadow: 0 30px 90px rgba(0,0,0,.6); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); }
+  dialog::backdrop { background: radial-gradient(1200px 600px at 50% 40%, rgba(45,212,191,.10), rgba(3,6,12,.72)); backdrop-filter: blur(3px); }
+  dialog form { padding: 26px 26px 22px; }
+  dialog h2 { margin: 0 0 4px; font-size: 20px; }
+  dialog p { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+  .field { display: flex; gap: 10px; }
+  .field input { flex: 1; min-width: 0; background: rgba(255,255,255,.05); border: 1px solid var(--line-strong); color: var(--text);
+    border-radius: 11px; padding: 12px 14px; font-size: 13.5px; outline: none; }
+  .field input:focus { border-color: var(--accent); box-shadow: 0 0 0 4px rgba(45,212,191,.15); }
+  .examples { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { border: 1px solid var(--line); background: rgba(255,255,255,.03); color: var(--muted); border-radius: 99px;
+    padding: 5px 10px; font-size: 11.5px; cursor: pointer; }
+  .chip:hover { color: var(--text); border-color: var(--accent); }
+  .dlg-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 18px; color: var(--muted); font-size: 11.5px; }
+  .maplibregl-ctrl-attrib { background: rgba(8,12,22,.6) !important; color: var(--muted) !important; }
+  .maplibregl-ctrl-attrib a { color: var(--muted) !important; }
+  .maplibregl-ctrl-group { background: var(--panel) !important; border: 1px solid var(--line); }
+  .maplibregl-ctrl-group button span { filter: invert(1) opacity(.8); }
+  ::-webkit-scrollbar { width: 8px; } ::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 99px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<aside id="panel" class="hidden" aria-label="Results">
+  <div class="brand">
+    <div class="logo" aria-hidden="true"></div>
+    <div><h1>GeoMAD Browser</h1><p>STAC items &amp; RGB imagery from S3</p></div>
+  </div>
+  <div class="section">
+    <div class="label"><span>Path</span><button class="btn" id="change">Change</button></div>
+    <div class="path mono" id="pathLabel">–</div>
+    <div class="stats">
+      <div class="stat"><b id="sItems">0</b><span>STAC items</span></div>
+      <div class="stat"><b id="sShown">0</b><span>imagery on</span></div>
+      <div class="stat"><b id="sYears">–</b><span>period</span></div>
+    </div>
+    <div class="progress"><i id="bar"></i></div>
+    <div class="status" id="status"></div>
+  </div>
+  <div class="section">
+    <div class="row"><label for="tImg">RGB imagery</label><label class="switch"><input id="tImg" type="checkbox" checked><span></span></label></div>
+    <div class="row"><label for="tWmts">DEP GeoMAD <span style="color:var(--muted)">(prod WMTS)</span></label><label class="switch"><input id="tWmts" type="checkbox"><span></span></label></div>
+    <div class="row"><label for="tFoot">Footprints</label><label class="switch"><input id="tFoot" type="checkbox" checked><span></span></label></div>
+    <div class="row"><label for="opacity">Imagery opacity</label><input id="opacity" type="range" min="0" max="1" step="0.05" value="1"></div>
+  </div>
+  <div class="section" style="padding-bottom:8px"><input id="search" type="search" placeholder="Filter by tile id or date…" autocomplete="off"></div>
+  <div id="list"><div class="empty">No items loaded yet.</div></div>
+</aside>
+
+<div id="hint" class="off"></div>
+<div id="tooltip"></div>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlgForm">
+    <h2>Open a bucket path</h2>
+    <p>Lists the path with the public S3 API, reads every STAC item found, and maps each item's RGB <span class="mono">visual</span> asset.</p>
+    <div class="field">
+      <input id="pathInput" class="mono" spellcheck="false" autocomplete="off"
+             placeholder="s3://bucket/prefix/  or  https://bucket.s3.region.amazonaws.com/prefix/" required>
+      <button class="btn primary" id="go" value="go">Browse</button>
+    </div>
+    <div class="examples" id="examples"></div>
+    <div class="dlg-foot"><span>Region <select id="region" class="mono" style="background:transparent;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:2px 4px">
+      <option>us-west-2</option><option>us-east-1</option><option>ap-southeast-2</option><option>eu-central-1</option></select></span>
+      <span>Esc to close</span></div>
+  </form>
+</dialog>
+
+<script type="module">
+import { MapLibreOverlay } from "https://esm.sh/@deck.gl/maplibre@9.4.2";
+import { GeoJsonLayer } from "https://esm.sh/@deck.gl/layers@9.4.2";
+import { COGLayer, COGSource } from "https://esm.sh/@developmentseed/deck.gl-geotiff@0.10.0";
+import { DecoderPool } from "https://esm.sh/@developmentseed/geotiff@0.10.0";
+import { parseWkt, epsgResolver as defaultEpsgResolver } from "https://esm.sh/@developmentseed/proj@0.10.0";
+
+// ---------------------------------------------------------------- config
+const DEFAULT_PATH = "s3://dep-public-staging/dep_s2_geomad/1-0-0b1/";
+const EXAMPLES = [
+  "s3://dep-public-staging/dep_s2_geomad/1-0-0b1/",
+  "s3://dep-public-staging/dep_s2_geomad/1-0-0-ua/",
+  "s3://dep-public-data/dep_s2_geomad/",
+];
+const WMTS_TILES = "https://ows.prod.digitalearthpacific.io/wmts?service=WMTS&request=GetTile&version=1.0.0" +
+  "&layer=dep_s2_geomad&style=simple_rgb&format=image/png&tilematrixset=WholeWorld_WebMercator" +
+  "&tilematrix={z}&tilerow={y}&tilecol={x}";
+const MAX_IMAGERY = 160;      // most COG layers drawn at once
+const OPEN_CONCURRENCY = 8;   // COG header reads in flight
+const ITEM_CONCURRENCY = 12;  // STAC item fetches in flight (6 per host, over 2 hosts)
+
+// EPSG:3832 (WGS 84 / PDC Mercator, the Pacific grid) isn't built into proj4,
+// so register it here instead of fetching it from epsg.io at runtime.
+const PROJJSON_3832 = {"type":"ProjectedCRS","name":"WGS 84 / PDC Mercator","base_crs":{"name":"WGS 84","datum_ensemble":{"name":"World Geodetic System 1984 ensemble","members":[{"name":"World Geodetic System 1984 (Transit)"},{"name":"World Geodetic System 1984 (G730)"},{"name":"World Geodetic System 1984 (G873)"},{"name":"World Geodetic System 1984 (G1150)"},{"name":"World Geodetic System 1984 (G1674)"},{"name":"World Geodetic System 1984 (G1762)"},{"name":"World Geodetic System 1984 (G2139)"},{"name":"World Geodetic System 1984 (G2296)"}],"ellipsoid":{"name":"WGS 84","semi_major_axis":6378137,"inverse_flattening":298.257223563},"accuracy":"2.0"},"coordinate_system":{"subtype":"ellipsoidal","axis":[{"name":"Geodetic latitude","abbreviation":"Lat","direction":"north","unit":"degree"},{"name":"Geodetic longitude","abbreviation":"Lon","direction":"east","unit":"degree"}]},"id":{"authority":"EPSG","code":4326}},"conversion":{"name":"PDC Mercator","method":{"name":"Mercator (variant A)","id":{"authority":"EPSG","code":9804}},"parameters":[{"name":"Latitude of natural origin","value":0,"unit":"degree","id":{"authority":"EPSG","code":8801}},{"name":"Longitude of natural origin","value":150,"unit":"degree","id":{"authority":"EPSG","code":8802}},{"name":"Scale factor at natural origin","value":1,"unit":"unity","id":{"authority":"EPSG","code":8805}},{"name":"False easting","value":0,"unit":"metre","id":{"authority":"EPSG","code":8806}},{"name":"False northing","value":0,"unit":"metre","id":{"authority":"EPSG","code":8807}}]},"coordinate_system":{"subtype":"Cartesian","axis":[{"name":"Easting","abbreviation":"X","direction":"east","unit":"metre"},{"name":"Northing","abbreviation":"Y","direction":"north","unit":"metre"}]},"id":{"authority":"EPSG","code":3832}};
+const PROJ_3832 = parseWkt(PROJJSON_3832);
+const epsgResolver = async (code) => (code === 3832 ? PROJ_3832 : defaultEpsgResolver(code));
+
+// ---------------------------------------------------------------- decoder pool
+// The library's default pool starts a module worker from its own (CDN) URL,
+// which browsers refuse cross-origin. A same-origin Blob worker that imports
+// the CDN module works; if it doesn't, decode on the main thread instead.
+const WORKER_MODULE = "https://esm.sh/@developmentseed/geotiff@0.10.0/pool/worker";
+async function makeDecoderPool() {
+  try {
+    const src = URL.createObjectURL(new Blob([`import "${WORKER_MODULE}";`], { type: "text/javascript" }));
+    const probeSrc = URL.createObjectURL(new Blob([`import "${WORKER_MODULE}"; postMessage("ready");`], { type: "text/javascript" }));
+    await new Promise((resolve, reject) => {
+      const w = new Worker(probeSrc, { type: "module" });
+      const t = setTimeout(() => { w.terminate(); reject(new Error("worker timeout")); }, 20000);
+      w.onmessage = () => { clearTimeout(t); w.terminate(); resolve(); };
+      w.onerror = (e) => { clearTimeout(t); w.terminate(); reject(e); };
+    });
+    const size = Math.max(2, Math.min(navigator.hardwareConcurrency || 4, 8));
+    console.info(`[browser] decoding in ${size} web workers`);
+    return new DecoderPool({ size, createWorker: () => new Worker(src, { type: "module" }) });
+  } catch (e) {
+    console.warn("[browser] web workers unavailable, decoding on the main thread", e);
+    return new DecoderPool({ size: 0 });
+  }
+}
+const poolPromise = makeDecoderPool();
+
+// ---------------------------------------------------------------- helpers
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function setStatus(msg, err = false) { $("status").textContent = msg; $("status").classList.toggle("err", err); }
+function setBar(frac) { $("bar").style.width = `${Math.round(Math.max(0, Math.min(1, frac)) * 100)}%`; }
+function hint(msg) { $("hint").textContent = msg || ""; $("hint").classList.toggle("off", !msg); }
+
+async function pool(items, n, fn) {
+  let i = 0;
+  const workers = Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length) { const k = i++; await fn(items[k], k); }
+  });
+  await Promise.all(workers);
+}
+
+/** Parse s3://bucket/prefix or https://bucket.s3[.region].amazonaws.com/prefix (or path-style). */
+function parsePath(input, regionHint) {
+  const s = input.trim();
+  let m = s.match(/^s3:\/\/([^/]+)\/?(.*)$/i);
+  if (m) return { bucket: m[1], prefix: m[2], region: regionHint };
+  try {
+    const u = new URL(s);
+    m = u.hostname.match(/^(.+)\.s3[.-]([a-z0-9-]+)?\.?amazonaws\.com$/i);
+    if (m) {
+      const region = (m[2] && m[2] !== "s3") ? m[2] : regionHint;
+      return { bucket: m[1], prefix: decodeURIComponent(u.pathname.replace(/^\//, "")), region };
+    }
+    m = u.hostname.match(/^s3[.-]([a-z0-9-]+)\.amazonaws\.com$/i);
+    if (m) { const [, b, ...rest] = u.pathname.split("/"); return { bucket: b, prefix: decodeURIComponent(rest.join("/")), region: m[1] }; }
+  } catch { /* fall through */ }
+  // bare "bucket/prefix"
+  m = s.match(/^([a-z0-9.-]+)\/(.*)$/i);
+  if (m) return { bucket: m[1], prefix: m[2], region: regionHint };
+  throw new Error("Couldn't read that path. Try s3://bucket/prefix/");
+}
+const endpoint = ({ bucket, region }) => `https://${bucket}.s3.${region}.amazonaws.com`;
+// S3 answers on several hostnames. Browsers allow ~6 HTTP/1.1 connections per
+// host, so STAC items are read through two other hostnames, leaving the main
+// one free for imagery tiles.
+const itemMirrors = ({ bucket, region }) => [
+  `https://s3.${region}.amazonaws.com/${bucket}`,
+  ...(bucket.includes(".") ? [] : [`https://${bucket}.s3.dualstack.${region}.amazonaws.com`]),
+];
+
+async function listStacItems(loc, onPage) {
+  const keys = [];
+  let token = null, pages = 0;
+  do {
+    const q = new URLSearchParams({ "list-type": "2", prefix: loc.prefix, "max-keys": "1000" });
+    if (token) q.set("continuation-token", token);
+    const res = await fetch(`${endpoint(loc)}/?${q}`);
+    if (!res.ok) throw new Error(`Listing failed: HTTP ${res.status} (is the bucket public and in ${loc.region}?)`);
+    const xml = new DOMParser().parseFromString(await res.text(), "application/xml");
+    for (const c of xml.getElementsByTagName("Contents")) {
+      const key = c.getElementsByTagName("Key")[0]?.textContent || "";
+      if (/(stac-item|item)\.json$/i.test(key) || /\.stac\.json$/i.test(key)) keys.push(key);
+    }
+    token = xml.getElementsByTagName("IsTruncated")[0]?.textContent === "true"
+      ? xml.getElementsByTagName("NextContinuationToken")[0]?.textContent : null;
+    onPage?.(++pages, keys.length);
+  } while (token);
+  return keys;
+}
+
+/** Longitudes for the Pacific: keep values continuous across 180° by using 0–360. */
+const wrapLon = (x) => (x < 0 ? x + 360 : x);
+function unwrapGeometry(g) {
+  const fix = (c) => (typeof c[0] === "number" ? [wrapLon(c[0]), c[1]] : c.map(fix));
+  return g && { ...g, coordinates: fix(g.coordinates) };
+}
+function lonLatBounds(g) {
+  let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+  const walk = (c) => { if (typeof c[0] === "number") { w = Math.min(w, c[0]); e = Math.max(e, c[0]); s = Math.min(s, c[1]); n = Math.max(n, c[1]); } else c.forEach(walk); };
+  walk(g.coordinates);
+  return [w, s, e, n];
+}
+function pickRgbAsset(item) {
+  const a = item.assets || {};
+  if (a.visual) return a.visual;
+  for (const v of Object.values(a)) if ((v.roles || []).includes("visual")) return v;
+  for (const k of ["rgb", "tci", "TCI", "true_color"]) if (a[k]) return a[k];
+  return null;
+}
+function tileLabel(item) {
+  const m = (item.id || "").match(/(\d{3})_(\d{3})_(\d{4})/);
+  return m ? `${+m[1]}, ${+m[2]} · ${m[3]}` : item.id;
+}
+
+// ---------------------------------------------------------------- map
+const map = new maplibregl.Map({
+  container: "map",
+  style: "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+  center: [170, -12], zoom: 3, minZoom: 1, maxZoom: 16,
+  attributionControl: { compact: true }, renderWorldCopies: true,
+});
+map.addControl(new maplibregl.NavigationControl({ visualizePitch: false }), "top-right");
+map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-right");
+// Interleaved, so deck.gl layers can sit below the basemap's labels.
+const overlay = new MapLibreOverlay({ interleaved: true, layers: [] });
+let labelsId;  // first label (symbol) layer in the basemap; everything we add goes under it
+map.addControl(overlay);
+
+// ---------------------------------------------------------------- state
+const state = { items: [], byId: new Map(), visibleIds: new Set(), hoverId: null, activeId: null, opacity: 1,
+  showImg: true, showFoot: true, filter: "", loadToken: 0 };
+const sources = new Map();   // id -> { status, source?, promise? }
+let openQueue = [], opening = 0, decoderPool = null;
+
+function requestSource(it) {
+  if (sources.has(it.id)) return;
+  sources.set(it.id, { status: "queued" });
+  openQueue.push(it);
+  pumpOpens();
+}
+function pumpOpens() {
+  while (opening < OPEN_CONCURRENCY && openQueue.length) {
+    // Open what's on screen first, closest to the map centre.
+    const c = map.getCenter(); const cx = wrapLon(c.lng);
+    openQueue.sort((a, b) => Math.hypot(a.cx - cx, a.cy - c.lat) - Math.hypot(b.cx - cx, b.cy - c.lat));
+    const it = openQueue.shift();
+    if (!state.visibleIds.has(it.id)) { sources.delete(it.id); continue; }
+    const token = state.loadToken;
+    opening++;
+    const rec = sources.get(it.id); rec.status = "opening";
+    COGSource.open(it.href, { epsgResolver })
+      .then((source) => { if (token !== state.loadToken) return; rec.status = "ready"; rec.source = source; })
+      .catch((err) => { if (token !== state.loadToken) return; rec.status = "error"; console.warn("[browser] COG open failed", it.href, err); })
+      .finally(() => { opening--; if (token === state.loadToken) { markDot(it.id); render(); pumpOpens(); } });
+  }
+}
+
+function updateVisible() {
+  if (!state.items.length) return;
+  const b = map.getBounds();
+  let w = b.getWest(), e = b.getEast();
+  const s = b.getSouth(), n = b.getNorth();
+  const span = e - w;
+  const hits = [];
+  for (const it of state.items) {
+    if (!it.href) continue;
+    const [iw, is_, ie, in_] = it.bounds;
+    if (in_ < s || is_ > n) continue;
+    // test the item and its copies one world either side
+    const lonHit = [-360, 0, 360].some((o) => ie + o >= w && iw + o <= e) || span >= 360;
+    if (lonHit) hits.push(it);
+  }
+  const c = map.getCenter(); const cx = wrapLon(c.lng);
+  hits.sort((a, b) => Math.hypot(a.cx - cx, a.cy - c.lat) - Math.hypot(b.cx - cx, b.cy - c.lat));
+  const chosen = hits.slice(0, MAX_IMAGERY);
+  state.visibleIds = new Set(chosen.map((i) => i.id));
+  if (state.showImg) chosen.forEach(requestSource);
+  if (hits.length > MAX_IMAGERY) hint(`Showing imagery for the ${MAX_IMAGERY} nearest of ${hits.length} items in view — zoom in for the rest`);
+  else hint("");
+  render();
+}
+
+function render() {
+  const layers = [];
+  if (state.showImg) {
+    for (const id of state.visibleIds) {
+      const rec = sources.get(id);
+      if (!rec || rec.status !== "ready") continue;
+      layers.push(new COGLayer({ id: `cog-${id}`, source: rec.source, pool: decoderPool, opacity: state.opacity, beforeId: labelsId }));
+    }
+  }
+  $("sShown").textContent = layers.length;
+  if (state.showFoot && state.items.length) {
+    const feats = state.items.filter((it) => it.geometry && it.visible).map((it) => ({ type: "Feature", id: it.id, geometry: it.geometry, properties: { id: it.id } }));
+    layers.push(new GeoJsonLayer({
+      id: "footprints", data: { type: "FeatureCollection", features: feats }, beforeId: labelsId,
+      pickable: true, stroked: true, filled: true, lineWidthUnits: "pixels", wrapLongitude: true,
+      getLineWidth: (f) => (f.id === state.hoverId || f.id === state.activeId ? 2.5 : 1),
+      getLineColor: (f) => (f.id === state.activeId ? [255, 255, 255, 255] : f.id === state.hoverId ? [56, 189, 248, 255] : [45, 212, 191, 150]),
+      getFillColor: (f) => (f.id === state.hoverId ? [56, 189, 248, 40] : f.id === state.activeId ? [255, 255, 255, 25] : [45, 212, 191, 8]),
+      updateTriggers: { getLineWidth: [state.hoverId, state.activeId], getLineColor: [state.hoverId, state.activeId], getFillColor: [state.hoverId, state.activeId] },
+      onHover: ({ object, x, y }) => {
+        const id = object?.id ?? null;
+        if (id !== state.hoverId) { state.hoverId = id; render(); }
+        const tip = $("tooltip");
+        if (object) {
+          const it = state.byId.get(id);
+          tip.innerHTML = `<b>${tileLabel(it)}</b><br><span class="mono">${it.id}</span><br>${it.datetime || ""}` +
+            `${it.count != null ? `<br>count mean ${it.count}` : ""}`;
+          tip.style.display = "block"; tip.style.left = `${x + 14}px`; tip.style.top = `${y + 14}px`;
+        } else tip.style.display = "none";
+      },
+      onClick: ({ object }) => object && focusItem(object.id),
+    }));
+  }
+  overlay.setProps({ layers, getCursor: ({ isHovering }) => (isHovering ? "pointer" : "grab") });
+}
+
+function focusItem(id, fly = true) {
+  const it = state.byId.get(id); if (!it) return;
+  state.activeId = id;
+  document.querySelectorAll(".item.active").forEach((el) => el.classList.remove("active"));
+  const el = document.querySelector(`.item[data-id="${CSS.escape(id)}"]`);
+  if (el) { el.classList.add("active"); el.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+  if (fly) map.fitBounds([[it.bounds[0], it.bounds[1]], [it.bounds[2], it.bounds[3]]], { padding: 80, duration: 900, maxZoom: 11 });
+  render();
+}
+
+// ---------------------------------------------------------------- list UI
+function markDot(id) {
+  const dot = document.querySelector(`.item[data-id="${CSS.escape(id)}"] .dot`);
+  if (!dot) return;
+  const it = state.byId.get(id); const rec = sources.get(id);
+  dot.className = "dot " + (!it.href ? "noimg" : rec?.status === "ready" ? "loaded" : rec?.status === "error" ? "err" : "");
+}
+function renderList() {
+  const q = state.filter.toLowerCase();
+  const rows = state.items.filter((it) => !q || it.id.toLowerCase().includes(q) || (it.datetime || "").includes(q) || tileLabel(it).includes(q));
+  const list = $("list");
+  if (!rows.length) { list.innerHTML = `<div class="empty">${state.items.length ? "No items match that filter." : "No items loaded yet."}</div>`; return; }
+  list.innerHTML = rows.slice(0, 2000).map((it) =>
+    `<div class="item" data-id="${it.id}"><span class="dot"></span><div><div class="name mono">${tileLabel(it)}</div>` +
+    `<div class="sub">${it.href ? "RGB visual" : "no RGB asset"}${it.datetime ? " · " + it.datetime.slice(0, 10) : ""}</div></div></div>`).join("");
+  rows.slice(0, 2000).forEach((it) => markDot(it.id));
+}
+$("list").addEventListener("click", (e) => { const row = e.target.closest(".item"); if (row) focusItem(row.dataset.id); });
+$("list").addEventListener("mouseover", (e) => { const row = e.target.closest(".item"); const id = row?.dataset.id ?? null; if (id !== state.hoverId) { state.hoverId = id; render(); } });
+$("search").addEventListener("input", (e) => { state.filter = e.target.value; renderList(); });
+$("tImg").addEventListener("change", (e) => { state.showImg = e.target.checked; updateVisible(); });
+$("tFoot").addEventListener("change", (e) => { state.showFoot = e.target.checked; render(); });
+$("opacity").addEventListener("input", (e) => { state.opacity = +e.target.value; render(); });
+
+// ---------------------------------------------------------------- load
+async function load(input) {
+  const token = ++state.loadToken;
+  sources.clear(); openQueue = []; state.items = []; state.byId.clear(); state.visibleIds = new Set(); state.activeId = null;
+  render(); renderList();
+  $("panel").classList.remove("hidden");
+  $("sItems").textContent = "0"; $("sYears").textContent = "–"; setBar(0);
+  let loc;
+  try { loc = parsePath(input, $("region").value); } catch (e) { setStatus(e.message, true); openDialog(); return; }
+  $("pathLabel").textContent = `s3://${loc.bucket}/${loc.prefix}`;
+  const url = new URL(location.href); url.searchParams.set("path", `s3://${loc.bucket}/${loc.prefix}`); url.searchParams.set("region", loc.region);
+  history.replaceState(null, "", url);
+  try {
+    setStatus("Listing objects…");
+    const keys = await listStacItems(loc, (pages, n) => { if (token === state.loadToken) setStatus(`Listing objects… page ${pages}, ${n} STAC items so far`); });
+    if (token !== state.loadToken) return;
+    if (!keys.length) { setStatus("No STAC item JSON files under that path.", true); return; }
+    setStatus(`Reading ${keys.length} STAC items…`);
+    let done = 0, failed = 0, fitted = false;
+    const base = endpoint(loc), mirrors = itemMirrors(loc);
+    const fitAll = (duration) => {
+      const all = state.items.reduce((a, i) => [Math.min(a[0], i.bounds[0]), Math.min(a[1], i.bounds[1]), Math.max(a[2], i.bounds[2]), Math.max(a[3], i.bounds[3])], [Infinity, Infinity, -Infinity, -Infinity]);
+      // Longitudes are 0–360, so this frames the Pacific without jumping the dateline.
+      if (isFinite(all[0])) map.fitBounds([[all[0], all[1]], [all[2], all[3]]], { padding: { top: 60, bottom: 60, left: 400, right: 60 }, duration, maxZoom: 10 });
+    };
+    await pool(keys, ITEM_CONCURRENCY, async (key, k) => {
+      if (token !== state.loadToken) return;
+      const path = key.split("/").map(encodeURIComponent).join("/");
+      const itemUrl = `${base}/${path}`;
+      try {
+        let res;
+        try { res = await fetch(`${mirrors[k % mirrors.length]}/${path}`); } catch { res = null; }
+        if (!res || !res.ok) res = await fetch(itemUrl);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const item = await res.json();
+        if (item.type !== "Feature") throw new Error("not a STAC item");
+        const asset = pickRgbAsset(item);
+        const href = asset ? new URL(asset.href, itemUrl).href : null;
+        const geometry = unwrapGeometry(item.geometry);
+        const bounds = geometry ? lonLatBounds(geometry) : null;
+        if (!bounds) throw new Error("no geometry");
+        const it = {
+          id: item.id, href, geometry, bounds, url: itemUrl, visible: true,
+          cx: (bounds[0] + bounds[2]) / 2, cy: (bounds[1] + bounds[3]) / 2,
+          datetime: item.properties?.datetime || item.properties?.start_datetime || "",
+          count: item.assets?.count?.["raster:bands"]?.[0]?.statistics?.mean?.toFixed?.(1) ?? null,
+        };
+        if (token !== state.loadToken) return;
+        state.items.push(it); state.byId.set(it.id, it);
+      } catch (e) { failed++; console.warn("[browser] item failed", itemUrl, e); }
+      done++;
+      setBar(done / keys.length);
+      $("sItems").textContent = state.items.length;
+      if (done % 40 === 0 || done === keys.length) {
+        setStatus(`Read ${done} of ${keys.length} STAC items…`);
+        if (!fitted && state.items.length) { fitted = true; fitAll(800); }
+        updateVisible();  // draw footprints and start imagery while the rest load
+      }
+    });
+    if (token !== state.loadToken) return;
+    state.items.sort((a, b) => a.id.localeCompare(b.id));
+    const years = [...new Set(state.items.map((i) => (i.datetime || "").slice(0, 4)).filter(Boolean))].sort();
+    $("sYears").textContent = years.length ? (years.length > 1 ? `${years[0]}–${years.at(-1).slice(2)}` : years[0]) : "–";
+    renderList();
+    const noImg = state.items.filter((i) => !i.href).length;
+    setStatus(`${state.items.length} items${failed ? `, ${failed} unreadable` : ""}${noImg ? `, ${noImg} without an RGB asset` : ""}. Click a tile to zoom.`, failed > 0 && !state.items.length);
+    fitAll(1200);
+    updateVisible();
+  } catch (e) {
+    if (token === state.loadToken) { setStatus(e.message || String(e), true); console.error(e); }
+  }
+}
+
+// ---------------------------------------------------------------- dialog
+const dlg = $("dlg");
+$("examples").innerHTML = EXAMPLES.map((p) => `<button type="button" class="chip mono" data-p="${p}">${p.replace("s3://", "")}</button>`).join("");
+$("examples").addEventListener("click", (e) => { const b = e.target.closest(".chip"); if (b) $("pathInput").value = b.dataset.p; });
+function openDialog() { if (!dlg.open) dlg.showModal(); $("pathInput").focus(); $("pathInput").select(); }
+$("change").addEventListener("click", openDialog);
+$("dlgForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const v = $("pathInput").value.trim(); if (!v) return;
+  dlg.close(); load(v);
+});
+
+// ---------------------------------------------------------------- boot
+const params = new URLSearchParams(location.search);
+const hostRegion = location.hostname.match(/\.s3[.-]([a-z0-9-]+)\.amazonaws\.com$/)?.[1];
+const region = params.get("region") || hostRegion || "us-west-2";
+if (![...$("region").options].some((o) => o.value === region)) $("region").add(new Option(region, region));
+$("region").value = region;
+$("pathInput").value = params.get("path") || DEFAULT_PATH;
+
+map.on("load", async () => {
+  // Current production GeoMAD from the DEP OWS server, hidden until toggled on.
+  map.addSource("dep-geomad-wmts", { type: "raster", tiles: [WMTS_TILES], tileSize: 256, maxzoom: 14,
+    attribution: '<a href="https://digitalearthpacific.org">Digital Earth Pacific</a>' });
+  labelsId = map.getStyle().layers.find((l) => l.type === "symbol")?.id;
+  map.addLayer({ id: "dep-geomad-wmts", type: "raster", source: "dep-geomad-wmts",
+    layout: { visibility: "none" }, paint: { "raster-fade-duration": 200 } }, labelsId);
+  $("tWmts").addEventListener("change", (e) => map.setLayoutProperty("dep-geomad-wmts", "visibility", e.target.checked ? "visible" : "none"));
+  decoderPool = await poolPromise;
+  map.on("moveend", updateVisible);
+  if (params.get("path")) load(params.get("path")); else openDialog();
+});
+window.__browser = { state, sources, map, overlay };  // for debugging in the console
+</script>
+</body>
+</html>
