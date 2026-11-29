@@ -81,24 +81,6 @@ def main(
     n_workers: int = 2,
     threads_per_worker: int = 32,
     xy_chunk_size: int = 3201,
-    load_chunk_size: Annotated[
-        int | None,
-        typer.Option(
-            help=(
-                "Spatial chunk size for loading. Larger chunks mean far fewer S3 "
-                "reads. Defaults to --xy-chunk-size."
-            )
-        ),
-    ] = None,
-    load_time_chunk: Annotated[
-        int,
-        typer.Option(
-            help=(
-                "Time chunk size for loading. 1 loads each date as its own task; "
-                "-1 loads all dates of a band and block in one task."
-            )
-        ),
-    ] = 1,
     geomad_threads: int = 10,
     decimated: bool = False,
     all_bands: Annotated[bool, typer.Option()] = True,
@@ -116,15 +98,6 @@ def main(
             )
         ),
     ] = None,
-    frisky: Annotated[
-        bool,
-        typer.Option(
-            help=(
-                "Run on the Frisky scheduler (getfrisky.dev). Telemetry can be "
-                "inspected with `frisky observe overview <dashboard url>`."
-            )
-        ),
-    ] = False,
     s2_old_filter: Annotated[bool, typer.Option()] = False,
     use_collection_one: Annotated[bool, typer.Option()] = False,
     only_tier_one: Annotated[bool, typer.Option()] = True,
@@ -139,8 +112,6 @@ def main(
     else:
         log.info("Running at 30 m")
         grid = PACIFIC_GRID_30
-
-    load_chunk_size = load_chunk_size or xy_chunk_size
 
     tile_index = tuple(int(i) for i in tile_id.split(","))
     geobox = grid.tile_geobox(tile_index)
@@ -222,7 +193,7 @@ def main(
         }
 
         ProcessorClass = GeoMADSentinel2Processor
-        chunks = dict(time=load_time_chunk, x=load_chunk_size, y=load_chunk_size)
+        chunks = dict(time=1, x=xy_chunk_size, y=xy_chunk_size)
         drop_vars = ["scl"]
     elif base_product == "s1":
         log.info("Configuring Sentinel-1 process")
@@ -245,7 +216,7 @@ def main(
         load_kwargs = {"patch_url": sign_url}
 
         ProcessorClass = GeoMADSentinel1Processor
-        chunks = dict(time=load_time_chunk, x=load_chunk_size, y=load_chunk_size)
+        chunks = dict(time=1, x=xy_chunk_size, y=xy_chunk_size)
     else:
         raise Exception(f"Base product {base_product} not supported")
 
@@ -312,12 +283,7 @@ def main(
             n_workers=n_workers,
             threads_per_worker=threads_per_worker,
             memory_limit=memory_limit,
-        ) as client:
-            if frisky:
-                from frisky import hijack
-
-                client = hijack(client)
-                log.info(f"Using Frisky, dashboard at {client.dashboard_link}")
+        ):
             log.info(
                 (
                     f"Started dask client with {n_workers} workers "
