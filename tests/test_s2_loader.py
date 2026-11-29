@@ -10,7 +10,14 @@ import xarray as xr
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from utils import has_boa_offset, merge_by_solar_day, remove_boa_offset  # noqa: E402
+from dep_tools.loaders import OdcLoader  # noqa: E402
+from utils import (  # noqa: E402
+    Sentinel2Loader,
+    has_boa_offset,
+    is_jp2,
+    merge_by_solar_day,
+    remove_boa_offset,
+)
 
 
 def _item(href, baseline):
@@ -59,3 +66,16 @@ def test_merge_by_solar_day():
     assert out.sizes["time"] == 2
     assert out.red.values.reshape(2, 2).tolist() == [[111, 300], [333, 444]]
     assert out.red.dtype == "uint16" and out.red.chunks[0] == (1, 1)
+
+
+def test_exclude_jp2(monkeypatch):
+    loaded = []
+    monkeypatch.setattr(
+        OdcLoader, "load", lambda self, items, areas=None: loaded.append(items)
+    )
+    cog, jp2 = _item("https://b/B04.tif", "05.11"), _item(
+        "s3://b/R10m/B04.jp2", "05.11"
+    )
+    assert is_jp2(jp2) and not is_jp2(cog)
+    Sentinel2Loader(include_jp2=False).load([cog, jp2])
+    assert loaded == [[cog]]

@@ -13,13 +13,18 @@ BOA_OFFSET = 1000
 BOA_OFFSET_BASELINE = 4.0
 
 
+def is_jp2(item) -> bool:
+    """Whether a Sentinel-2 L2A STAC Item's band assets are ESA's original JP2s
+    rather than COGs. (Items with COGs also list the JP2s, as extra
+    `<band>-jp2` assets.)"""
+    return item.assets["red"].href.endswith(".jp2")
+
+
 def has_boa_offset(item) -> bool:
     """Whether a Sentinel-2 L2A STAC Item's data still includes ESA's +1000
-    offset: its band assets are the original JP2s, from baseline 04.00 or later.
-    (Items with COGs also list the JP2s, as extra `<band>-jp2` assets.)"""
-    is_jp2 = item.assets["red"].href.endswith(".jp2")
+    offset: its band assets are JP2s, from baseline 04.00 or later."""
     baseline = float(item.properties.get("s2:processing_baseline", 0))
-    return is_jp2 and baseline >= BOA_OFFSET_BASELINE
+    return is_jp2(item) and baseline >= BOA_OFFSET_BASELINE
 
 
 def remove_boa_offset(ds: Dataset) -> Dataset:
@@ -61,10 +66,22 @@ class Sentinel2Loader(OdcLoader):
     the +1000 reflectance offset (see :func:`has_boa_offset`). Those scenes are
     loaded separately, the offset is removed, and they fill in where the COG
     scenes have no data for the same solar day.
+
+    Args:
+        include_jp2: Set to False to leave the JP2-only scenes out altogether.
+        **kwargs: Passed to :class:`OdcLoader`.
     """
+
+    def __init__(self, include_jp2: bool = True, **kwargs):
+        super().__init__(**kwargs)
+        self._include_jp2 = include_jp2
 
     def load(self, items, areas=None):
         items = list(items)
+        if not self._include_jp2:
+            items = [i for i in items if not is_jp2(i)]
+            if not items:
+                raise EmptyCollectionError("No items left without the JP2-only scenes")
         offset_items = [i for i in items if has_boa_offset(i)]
         other_items = [i for i in items if not has_boa_offset(i)]
         if not offset_items:
