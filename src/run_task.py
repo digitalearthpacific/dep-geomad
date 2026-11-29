@@ -306,7 +306,10 @@ def main(
                 "dataframe.shuffle.method": "p2p",
                 "distributed.worker.memory.target": False,
                 "distributed.worker.memory.spill": False,
-                "distributed.worker.memory.pause": 0.9,
+                # Never pause: an oversized tile should OOM fast and be retried
+                # with more memory, not crawl one task at a time (Frisky pauses
+                # against the container limit even with --memory-limit 0)
+                "distributed.worker.memory.pause": False,
                 "distributed.worker.memory.terminate": 0.98,
             }
         ):
