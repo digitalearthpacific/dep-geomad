@@ -129,9 +129,13 @@ def main(
         log.warning("Running at 1/10th resolution")
         geobox = geobox.zoom_out(10)
 
-    # Make sure we can access S3
+    # Make sure we can access S3. Requester pays: Earth Search's sentinel-2-l2a
+    # items for UTM zone 1's AV/AA squares (on the antimeridian) point at JP2s
+    # in the requester-pays sentinel-s2-l2a bucket rather than public COGs.
+    # Without it those reads are denied and skipped, leaving a strip with no
+    # data east of 180°. Has no effect on normal buckets or https COG reads.
     log.info("Configuring S3 access")
-    configure_s3_access(cloud_defaults=True)
+    configure_s3_access(cloud_defaults=True, requester_pays=True)
 
     client = boto3.client("s3")
 
