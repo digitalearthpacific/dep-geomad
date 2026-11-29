@@ -1,7 +1,6 @@
 from logging import INFO, Formatter, Logger, StreamHandler, getLogger
 
 import boto3
-import dask
 import typer
 from dask.distributed import Client
 from dep_tools.aws import object_exists
@@ -300,50 +299,37 @@ def main(
     )
 
     try:
-        # TODO: Shift dask config out to environment variables...
-        with dask.config.set(
-            {
-                "dataframe.shuffle.method": "p2p",
-                "distributed.worker.memory.target": False,
-                "distributed.worker.memory.spill": False,
-                # Never pause: an oversized tile should OOM fast and be retried
-                # with more memory, not crawl one task at a time (Frisky pauses
-                # against the container limit even with --memory-limit 0)
-                "distributed.worker.memory.pause": False,
-                "distributed.worker.memory.terminate": 0.98,
-            }
-        ):
-            with Client(
-                n_workers=n_workers,
-                threads_per_worker=threads_per_worker,
-                memory_limit=memory_limit,
-            ) as client:
-                if frisky:
-                    from frisky import hijack
+        with Client(
+            n_workers=n_workers,
+            threads_per_worker=threads_per_worker,
+            memory_limit=memory_limit,
+        ) as client:
+            if frisky:
+                from frisky import hijack
 
-                    client = hijack(client)
-                    log.info(f"Using Frisky, dashboard at {client.dashboard_link}")
-                log.info(
-                    (
-                        f"Started dask client with {n_workers} workers "
-                        f"and {threads_per_worker} threads with "
-                        f"{memory_limit} memory"
-                    )
+                client = hijack(client)
+                log.info(f"Using Frisky, dashboard at {client.dashboard_link}")
+            log.info(
+                (
+                    f"Started dask client with {n_workers} workers "
+                    f"and {threads_per_worker} threads with "
+                    f"{memory_limit} memory"
                 )
-                paths = Task(
-                    itempath=itempath,
-                    id=tile_index,
-                    area=geobox,
-                    searcher=searcher,
-                    loader=loader,
-                    processor=processor,
-                    writer=writer,
-                    logger=log,
-                    post_processor=post_processor,
-                    stac_creator=stac_creator,
-                    # Sets the start, end and centre datetimes of the STAC Item
-                    period=datetime,
-                ).run()
+            )
+            paths = Task(
+                itempath=itempath,
+                id=tile_index,
+                area=geobox,
+                searcher=searcher,
+                loader=loader,
+                processor=processor,
+                writer=writer,
+                logger=log,
+                post_processor=post_processor,
+                stac_creator=stac_creator,
+                # Sets the start, end and centre datetimes of the STAC Item
+                period=datetime,
+            ).run()
     except EmptyCollectionError:
         log.info("No items found for this tile")
         raise typer.Exit()  # Exit with success
