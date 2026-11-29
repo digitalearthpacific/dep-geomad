@@ -1,24 +1,25 @@
-FROM ghcr.io/osgeo/gdal:ubuntu-full-3.7.3
+FROM ghcr.io/osgeo/gdal:ubuntu-full-3.13.3
 
-# Don't use old pygeos
-ENV USE_PYGEOS=0
-
-RUN rm -f /etc/apt/sources.list.d/apache-arrow.sources \
-    && apt-get update && apt-get install -y \
-    python3-pip \
+# Compilers and headers for packages built from source against the image's
+# GDAL (rasterio, fiona); git for git+ requirements
+RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-dev \
     git \
-    libpq-dev \
     ca-certificates \
     build-essential \
-    # odc-algo now requires rust
-    rustc \
-    cargo \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install --no-cache-dir --upgrade pip setuptools wheel
+COPY --from=ghcr.io/astral-sh/uv:0.10.4 /uv /usr/local/bin/uv
+
+# Install into the image's Python, alongside its GDAL bindings
+ENV UV_SYSTEM_PYTHON=1 \
+    UV_BREAK_SYSTEM_PACKAGES=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_NO_CACHE=1
+
 COPY requirements.txt /tmp/requirements.txt
-RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
+# Build rasterio against the image's GDAL rather than using its bundled copy
+RUN uv pip install --no-binary rasterio -r /tmp/requirements.txt
 
 COPY . /code
 
