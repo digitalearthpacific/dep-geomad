@@ -108,6 +108,17 @@ def main(
             )
         ),
     ] = False,
+    include_s2_jp2: Annotated[
+        bool,
+        typer.Option(
+            help=(
+                "Use Sentinel-2 scenes that Earth Search only has as JP2s (e.g. "
+                "MGRS squares 1KAV and 1KAA, on the antimeridian), with ESA's "
+                "+1000 offset removed. They fill a strip that otherwise has no "
+                "data, from few scenes. Turn off to leave them out."
+            )
+        ),
+    ] = True,
     s2_old_filter: Annotated[bool, typer.Option()] = False,
     use_collection_one: Annotated[bool, typer.Option()] = False,
     only_tier_one: Annotated[bool, typer.Option()] = True,
@@ -193,7 +204,7 @@ def main(
         else:
             bands = S2_BANDS
 
-        load_kwargs = {"nodata": 0}
+        load_kwargs = {"nodata": 0, "include_jp2": include_s2_jp2}
 
         catalog = "https://earth-search.aws.element84.com/v1/"
 
