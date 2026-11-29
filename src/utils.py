@@ -1,9 +1,80 @@
+import numpy as np
 import odc.geo.xr  # noqa: F401  registers the .odc accessor
 from datacube_compute import geomedian_with_mads
 from dep_tools.exceptions import EmptyCollectionError
+from dep_tools.loaders import OdcLoader
 from dep_tools.processors import Processor
 from xarray import DataArray, Dataset
 from odc.algo import mask_cleanup, erase_bad
+
+# ESA adds 1000 to Sentinel-2 L2A reflectance from processing baseline 04.00
+# (January 2022) on. Earth Search's COGs have it removed; the original JP2s don't.
+BOA_OFFSET = 1000
+BOA_OFFSET_BASELINE = 4.0
+
+
+def has_boa_offset(item) -> bool:
+    """Whether a Sentinel-2 L2A STAC Item's data still includes ESA's +1000
+    offset: its band assets are the original JP2s, from baseline 04.00 or later.
+    (Items with COGs also list the JP2s, as extra `<band>-jp2` assets.)"""
+    is_jp2 = item.assets["red"].href.endswith(".jp2")
+    baseline = float(item.properties.get("s2:processing_baseline", 0))
+    return is_jp2 and baseline >= BOA_OFFSET_BASELINE
+
+
+def remove_boa_offset(ds: Dataset) -> Dataset:
+    """Subtract ESA's +1000 offset from the reflectance bands of `ds`. Nodata
+    (0) stays 0 and valid values stay at least 1. The scl band is untouched."""
+    for name, band in ds.data_vars.items():
+        if name == "scl":
+            continue
+        fixed = (band.clip(min=BOA_OFFSET + 1) - BOA_OFFSET).where(band > 0, 0)
+        ds[name] = fixed.astype(band.dtype).assign_attrs(band.attrs)
+        ds[name].encoding = band.encoding
+    return ds
+
+
+def merge_by_solar_day(first: Dataset, second: Dataset, longitude: float) -> Dataset:
+    """Merge two datasets into one observation per solar day, taking `first`
+    where it has data and `second` where it is nodata (0)."""
+    offset = np.timedelta64(int(longitude / 15 * 3600), "s")
+
+    def by_day(ds):
+        return ds.assign_coords(time=(ds.time + offset).dt.floor("D"))
+
+    first, second = by_day(first), by_day(second)
+    days = np.union1d(first.time.values, second.time.values)
+    first = first.reindex(time=days, fill_value=0)
+    second = second.reindex(time=days, fill_value=0)
+    merged = first.where(first != 0, second)
+    for name in merged.data_vars:
+        merged[name].encoding = first[name].encoding
+    return merged.chunk(time=1)
+
+
+class Sentinel2Loader(OdcLoader):
+    """An OdcLoader that makes Earth Search's JP2-only Sentinel-2 scenes match
+    its COGs.
+
+    Earth Search has no COGs for some MGRS squares (e.g. 1KAV and 1KAA, on the
+    antimeridian); their Items point at ESA's original JP2s, which still include
+    the +1000 reflectance offset (see :func:`has_boa_offset`). Those scenes are
+    loaded separately, the offset is removed, and they fill in where the COG
+    scenes have no data for the same solar day.
+    """
+
+    def load(self, items, areas=None):
+        items = list(items)
+        offset_items = [i for i in items if has_boa_offset(i)]
+        other_items = [i for i in items if not has_boa_offset(i)]
+        if not offset_items:
+            return super().load(items, areas)
+
+        fixed = remove_boa_offset(super().load(offset_items, areas))
+        if not other_items:
+            return fixed
+        longitude = areas.extent.centroid.to_crs("EPSG:4326").coords[0][0]
+        return merge_by_solar_day(super().load(other_items, areas), fixed, longitude)
 
 
 def mask_clouds(

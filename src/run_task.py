@@ -18,6 +18,7 @@ from utils import (
     GeoMADPostProcessor,
     GeoMADSentinel2Processor,
     GeoMADSentinel1Processor,
+    Sentinel2Loader,
 )
 from planetary_computer import sign_url
 
@@ -237,7 +238,8 @@ def main(
         catalog=catalog, collections=[collection], datetime=datetime, **search_kwargs
     )
 
-    loader = OdcLoader(
+    # Sentinel-2 needs the JP2 offset fix (see Sentinel2Loader)
+    loader = (Sentinel2Loader if base_product == "s2" else OdcLoader)(
         bands=bands,
         chunks=chunks,
         groupby="solar_day",
