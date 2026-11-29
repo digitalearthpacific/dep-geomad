@@ -2,3 +2,4 @@ typer
 planetary_computer
 git+https://github.com/digitalearthpacific/dep-tools.git@ae5207ccab3b1c7121854f814819bd166bc6b1f9
 https://github.com/auspatious/datacube-compute/releases/download/0.1.0/datacube_compute-0.1.0-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+frisky[dask]==0.7.2
