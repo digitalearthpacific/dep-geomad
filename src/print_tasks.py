@@ -138,7 +138,7 @@ def _filter_non_existing_tasks(
             sensor=base_product,
             dataset_id="geomad",
             version=version,
-            time=task["year"],
+            time=str(task["year"]),
             full_path_prefix=full_path_prefix,
         )
         stac_path = itempath.stac_path(task["tile-id"].split(","))
@@ -227,7 +227,7 @@ def main(
     # Makes a list no matter what
     years = years.split("-")
     if len(years) == 2:
-        years = range(int(years[0]), int(years[1]) + 1)
+        years = [str(y) for y in range(int(years[0]), int(years[1]) + 1)]
     elif len(years) > 2:
         raise ValueError(f"{'-'.join(years)} is not a valid value for --years")
 
