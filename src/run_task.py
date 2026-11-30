@@ -5,7 +5,7 @@ import typer
 from dask.distributed import Client
 from dep_tools.aws import object_exists
 from dep_tools.exceptions import EmptyCollectionError
-from dep_tools.grids import PACIFIC_GRID_10, PACIFIC_GRID_30
+from dep_tools.grids import PACIFIC_GRID_10
 from dep_tools.loaders import OdcLoader
 from dep_tools.namers import S3ItemPath
 from dep_tools.searchers import PystacSearcher
@@ -52,8 +52,6 @@ S2_PROCESSING = {
     ),
 }
 
-LANDSAT_BANDS = ["qa_pixel", "red", "green", "blue", "nir08", "swir16", "swir22"]
-
 
 def get_logger(region_code: str) -> Logger:
     """Set up a simple logger"""
@@ -76,8 +74,8 @@ def main(
     tile_id: Annotated[str, typer.Option()],
     datetime: Annotated[str, typer.Option()],
     version: Annotated[str, typer.Option()],
-    output_bucket: str = None,
-    base_product: str = "ls",
+    output_bucket: Annotated[str, typer.Option()],
+    base_product: str = "s2",
     memory_limit: str = "50GB",
     n_workers: int = 2,
     threads_per_worker: int = 32,
@@ -119,23 +117,17 @@ def main(
             )
         ),
     ] = True,
-    s2_old_filter: Annotated[bool, typer.Option()] = False,
     use_collection_one: Annotated[bool, typer.Option()] = False,
-    only_tier_one: Annotated[bool, typer.Option()] = True,
-    fall_back_to_tier_two: Annotated[bool, typer.Option()] = True,
 ) -> None:
     log = get_logger(tile_id)
     log.info("Starting processing.")
 
-    if base_product in ["s1", "s2"]:
-        log.info("Running at 10 m")
-        grid = PACIFIC_GRID_10
-    else:
-        log.info("Running at 30 m")
-        grid = PACIFIC_GRID_30
+    if base_product not in ("s1", "s2"):
+        raise ValueError(f"Base product {base_product!r} not supported")
 
+    log.info("Running at 10 m")
     tile_index = tuple(int(i) for i in tile_id.split(","))
-    geobox = grid.tile_geobox(tile_index)
+    geobox = PACIFIC_GRID_10.tile_geobox(tile_index)
 
     if decimated:
         log.warning("Running at 1/10th resolution")
@@ -173,30 +165,9 @@ def main(
     search_kwargs = {}
     processing = None
     load_kwargs = {}
-    processor_args = {}
     drop_vars = []
 
-    if base_product == "ls":
-        raise Exception("Only S2 is supported at the moment")
-
-        # bands = LANDSAT_BANDS
-        # if not all_bands:
-        #     bands = ["qa_pixel", "red", "green", "blue"]
-
-        # loader = LandsatOdcLoader(
-        #     **common_load_args,
-        #     odc_load_kwargs=dict(
-        #         fail_on_error=False,
-        #         resolution=resolution,
-        #         groupby="solar_day",
-        #         bands=bands,
-        #     ),
-        #     exclude_platforms=["landsat-7"],
-        #     only_tier_one=only_tier_one,
-        #     fall_back_to_tier_two=fall_back_to_tier_two,
-        # )
-        # ProcessorClass = GeoMADLandsatProcessor
-    elif base_product == "s2":
+    if base_product == "s2":
         log.info("Configuring Sentinel-2 process")
 
         if not all_bands:
@@ -274,7 +245,6 @@ def main(
         geomad_options=geomad_options,
         min_timesteps=5,
         drop_vars=drop_vars,
-        **processor_args,
     )
 
     # Custom writer so we write multithreaded
@@ -343,9 +313,12 @@ def main(
         log.exception(f"Failed to process with error: {e}")
         raise typer.Exit(code=1)
 
-    log.info(
-        f"Completed processing. Wrote {len(paths)} items to https://{output_bucket}.s3.us-west-2.amazonaws.com/{stac_document}"
+    output_url = (
+        f"{public_url_prefix.rstrip('/')}/{stac_document}"
+        if public_url_prefix
+        else f"s3://{output_bucket}/{stac_document}"
     )
+    log.info(f"Completed processing. Wrote {len(paths)} items to {output_url}")
 
 
 if __name__ == "__main__":

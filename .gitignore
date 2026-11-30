@@ -1,4 +1,8 @@
 data
 venv
+.venv
 __pycache__
 *.tif
+.DS_Store
+.pytest_cache
+.ruff_cache
