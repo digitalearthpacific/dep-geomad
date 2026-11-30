@@ -76,18 +76,35 @@ def _load_cached_tiles():
     ]
 
 
-def _has_stac_data(tile_index, year, base_product):
+_STAC_CLIENTS = threading.local()
+
+
+def _get_stac_client(catalog: str) -> StacClient:
+    clients = getattr(_STAC_CLIENTS, "clients", None)
+    if clients is None:
+        clients = {}
+        _STAC_CLIENTS.clients = clients
+    if catalog not in clients:
+        clients[catalog] = StacClient.open(catalog)
+    return clients[catalog]
+
+
+def _has_stac_data(tile_index, year, base_product, use_collection_one=False):
     """Fast check for data existence using max_items=1."""
     if base_product not in STAC_SETTINGS:
         return True
 
     settings = STAC_SETTINGS[base_product]
+    collections = settings["collections"]
+    if base_product == "s2" and use_collection_one:
+        collections = ["sentinel-2-c1-l2a"]
+
     geobox = PACIFIC_GRID_10.tile_geobox(tile_index)
     bbox = bbox_across_180(geobox)
-    client = StacClient.open(settings["catalog"])
+    client = _get_stac_client(settings["catalog"])
 
     search_kwargs = dict(
-        collections=settings["collections"],
+        collections=collections,
         datetime=str(year),
         max_items=1,
     )
@@ -103,11 +120,11 @@ def _has_stac_data(tile_index, year, base_product):
         return len(results) > 0
 
 
-def _find_existing_tasks(
+def _filter_non_existing_tasks(
     tasks, output_bucket, base_product, version, output_prefix, full_path_prefix, limit
 ):
-    """Check which tasks already have outputs using concurrent HEAD requests.
-    Stops early once enough non-existing tasks are found to satisfy limit."""
+    """Return tasks whose output does not yet exist in S3, using concurrent HEAD requests.
+    Stops early once `limit` verified non-existing tasks have been found."""
     thread_local = threading.local()
 
     def _get_client():
@@ -129,52 +146,56 @@ def _find_existing_tasks(
             stac_path = f"{output_prefix}/{stac_path}"
         return object_exists(output_bucket, stac_path, client=_get_client())
 
-    existing = set()
-    non_existing_count = 0
+    non_existing_indices = set()
     with ThreadPoolExecutor(max_workers=50) as executor:
-        future_to_task = {executor.submit(_check_exists, task): task for task in tasks}
-        for future in as_completed(future_to_task):
-            task = future_to_task[future]
-            if future.result():
-                existing.add((task["tile-id"], str(task["year"])))
-            else:
-                non_existing_count += 1
-                if limit is not None and non_existing_count >= limit:
-                    executor.shutdown(wait=False, cancel_futures=True)
+        future_to_idx = {
+            executor.submit(_check_exists, task): idx for idx, task in enumerate(tasks)
+        }
+        for future in as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            if not future.result():
+                non_existing_indices.add(idx)
+                if limit is not None and len(non_existing_indices) >= limit:
+                    for pending in future_to_idx:
+                        pending.cancel()
                     break
-    return existing
+
+    return [tasks[idx] for idx in sorted(non_existing_indices)]
 
 
-def _filter_stac(tasks, base_product, limit):
+def _filter_stac(tasks, base_product, limit, use_collection_one=False):
     """Filter tasks by STAC data existence, concurrently with early termination."""
-    valid_tasks = []
+    valid_indices = set()
     with ThreadPoolExecutor(max_workers=20) as executor:
-        future_to_task = {
+        future_to_idx = {
             executor.submit(
                 _has_stac_data,
                 tuple(int(i) for i in task["tile-id"].split(",")),
                 task["year"],
                 base_product,
-            ): task
-            for task in tasks
+                use_collection_one,
+            ): idx
+            for idx, task in enumerate(tasks)
         }
-        for future in as_completed(future_to_task):
-            task = future_to_task[future]
+        for future in as_completed(future_to_idx):
+            idx = future_to_idx[future]
             if future.result():
-                valid_tasks.append(task)
-                if limit is not None and len(valid_tasks) >= limit:
-                    executor.shutdown(wait=False, cancel_futures=True)
+                valid_indices.add(idx)
+                if limit is not None and len(valid_indices) >= limit:
+                    for pending in future_to_idx:
+                        pending.cancel()
                     break
-    return valid_tasks
+
+    return [tasks[idx] for idx in sorted(valid_indices)]
 
 
 def main(
     years: Annotated[str, typer.Option()],
     version: Annotated[str, typer.Option()],
     regions: Optional[str] = "ALL",
-    tile_buffer_kms: Optional[int] = 0.0,
+    tile_buffer_kms: float = 0.0,
     limit: Optional[str] = None,
-    base_product: str = "ls",
+    base_product: str = "s2",
     output_bucket: Annotated[
         Optional[str], typer.Option("--output-bucket", "--bucket")
     ] = None,
@@ -186,6 +207,7 @@ def main(
             help="Check STAC API for data existence before adding a tile to the task list."
         ),
     ] = False,
+    use_collection_one: Annotated[bool, typer.Option()] = False,
 ) -> None:
     country_codes = None if regions.upper() == "ALL" else regions.split(",")
 
@@ -207,7 +229,7 @@ def main(
     if len(years) == 2:
         years = range(int(years[0]), int(years[1]) + 1)
     elif len(years) > 2:
-        ValueError(f"{years} is not a valid value for --years")
+        raise ValueError(f"{'-'.join(years)} is not a valid value for --years")
 
     tasks = [
         {
@@ -223,20 +245,23 @@ def main(
         aws_region = get_s3_bucket_region(output_bucket)
         full_path_prefix = f"https://{output_bucket}.s3.{aws_region}.amazonaws.com/"
 
-        existing = _find_existing_tasks(
+        # Only early-stop S3 checks when we won't filter further by STAC data
+        s3_limit = None if check_stac else limit
+        tasks = _filter_non_existing_tasks(
             tasks,
             output_bucket,
             base_product,
             version,
             output_prefix,
             full_path_prefix,
-            limit,
+            s3_limit,
         )
-        tasks = [t for t in tasks if (t["tile-id"], str(t["year"])) not in existing]
 
     # Filter out tiles with no source data in the STAC catalog
     if check_stac:
-        tasks = _filter_stac(tasks, base_product, limit)
+        tasks = _filter_stac(
+            tasks, base_product, limit, use_collection_one=use_collection_one
+        )
 
     if limit is not None:
         tasks = tasks[0:limit]

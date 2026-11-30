@@ -4,7 +4,7 @@ from datacube_compute import geomedian_with_mads
 from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.loaders import OdcLoader
 from dep_tools.processors import Processor
-from xarray import DataArray, Dataset
+from xarray import Dataset
 from odc.algo import mask_cleanup, erase_bad
 
 # ESA adds 1000 to Sentinel-2 L2A reflectance from processing baseline 04.00
@@ -94,12 +94,7 @@ class Sentinel2Loader(OdcLoader):
         return merge_by_solar_day(super().load(other_items, areas), fixed, longitude)
 
 
-def mask_clouds(
-    xr: DataArray,
-    mask_filters: dict,
-    mask_high_values: bool = False,
-    return_mask: bool = False,
-) -> DataArray:
+def mask_clouds(xr: Dataset, mask_filters: dict) -> Dataset:
     """Takes a dictionary of value to a list of functions to mask that value in the scl
     band of the input xarray. Do this in the Datacubey way...
 
@@ -130,45 +125,28 @@ def mask_clouds(
         next_mask = mask_cleanup(to_mask, operation) if operation else to_mask
         mask = mask | next_mask
 
-    # Exclude pixels where R, G and B are > THRESHOLD (these are likely to be clouds)
-    THRESHOLD = 4000
-    if mask_high_values:
-        high_values = (
-            (xr["green"] > THRESHOLD)
-            & (xr["red"] > THRESHOLD)
-            & (xr["blue"] > THRESHOLD)
-        )
-        mask = mask | high_values
-
-    if return_mask:
-        return erase_bad(xr, mask), mask
-    else:
-        return erase_bad(xr, mask)
+    return erase_bad(xr, mask)
 
 
 class GeoMADProcessor(Processor):
     def __init__(
         self,
         send_area_to_processor: bool = False,
-        load_data_before_writing: bool = True,
         min_timesteps: int = 0,
-        geomad_options: dict = {
-            "num_threads": 4,
-            "work_chunks": (1000, 1000),
-            "maxiters": 1000,
-        },
-        drop_vars: list[str] = [],
-        preprocessor: Processor | None = None,
+        geomad_options: dict | None = None,
+        drop_vars: list[str] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(send_area_to_processor, **kwargs)
-        self.load_data_before_writing = load_data_before_writing
         self.min_timesteps = min_timesteps
-        self.geomad_options = geomad_options
-        self.drop_vars = drop_vars
-        self.preprocessor = preprocessor
+        self.geomad_options = (
+            dict(geomad_options)
+            if geomad_options is not None
+            else {"num_threads": 4, "work_chunks": (1000, 1000), "maxiters": 1000}
+        )
+        self.drop_vars = list(drop_vars) if drop_vars is not None else []
 
-    def process(self, xr: DataArray) -> Dataset:
+    def process(self, xr: Dataset) -> Dataset:
         # Raise an exception because this does nothing
         raise NotImplementedError(
             "GeoMADProcessor is an abstract class. Use GeoMADSentinel1Processor or GeoMADSentinel2Processor instead."
@@ -178,30 +156,31 @@ class GeoMADProcessor(Processor):
 class GeoMADSentinel2Processor(GeoMADProcessor):
     def __init__(
         self,
-        drop_vars: list[str] = ["scl"],
-        mask_filters: dict = {
-            "saturated or defective": [],
-            ("cloud medium probability", "cloud high probability"): [
-                ["opening", 3],
-                ["closing", 3],
-                ["dilation", 3],
-            ],
-        },
-        mask_high_values: bool = False,
-        scale_and_offset: bool = False,
+        drop_vars: list[str] | None = None,
+        mask_filters: dict | None = None,
         **kwargs,
     ) -> None:
-        super().__init__(drop_vars=drop_vars, **kwargs)
-        self.mask_filters = mask_filters
-        self.mask_high_values = mask_high_values
-        self.scale_and_offset = scale_and_offset
-
-    def _mask_clouds(self, xr: DataArray) -> DataArray:
-        return mask_clouds(
-            xr, mask_filters=self.mask_filters, mask_high_values=self.mask_high_values
+        super().__init__(
+            drop_vars=["scl"] if drop_vars is None else drop_vars,
+            **kwargs,
+        )
+        self.mask_filters = (
+            dict(mask_filters)
+            if mask_filters is not None
+            else {
+                "saturated or defective": [],
+                ("cloud medium probability", "cloud high probability"): [
+                    ["opening", 3],
+                    ["closing", 3],
+                    ["dilation", 3],
+                ],
+            }
         )
 
-    def process(self, xr: DataArray) -> Dataset:
+    def _mask_clouds(self, xr: Dataset) -> Dataset:
+        return mask_clouds(xr, mask_filters=self.mask_filters)
+
+    def process(self, xr: Dataset) -> Dataset:
         # Raise an exception if there's not enough data
         if xr.time.size < self.min_timesteps:
             raise EmptyCollectionError(
@@ -210,17 +189,10 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
 
         xr = self._mask_clouds(xr)
 
-        if self.scale_and_offset:
-            self.geomad_options["scale"] = 1 / 10_000
-            self.geomad_options["offset"] = 0
-
         if len(self.drop_vars) > 0:
             xr = xr.drop_vars(self.drop_vars)
 
-        geomad = geomedian_with_mads(xr, **self.geomad_options)
-
-        if self.load_data_before_writing:
-            geomad = geomad.compute()
+        geomad = geomedian_with_mads(xr, **self.geomad_options).compute()
 
         # Add nodata as 0 to the count variable
         geomad["count"].odc.nodata = 0
@@ -232,15 +204,12 @@ class GeoMADSentinel1Processor(GeoMADProcessor):
     def __init__(self, **kwargs) -> None:
         super(GeoMADSentinel1Processor, self).__init__(**kwargs)
 
-    def process(self, xr: DataArray) -> Dataset:
+    def process(self, xr: Dataset) -> Dataset:
         # Raise an exception if there's not enough data
         if xr.time.size < self.min_timesteps:
             raise EmptyCollectionError(
                 f"{xr.time.size} is less than {self.min_timesteps} timesteps"
             )
-
-        if self.preprocessor is not None:
-            xr = self.preprocessor.process(xr)
 
         data = xr
 
@@ -256,10 +225,7 @@ class GeoMADSentinel1Processor(GeoMADProcessor):
         geomad = geomedian_with_mads(data, **self.geomad_options)
 
         # Append the computed statistics to the geomad output
-        geomad = geomad.assign(stats)
-
-        if self.load_data_before_writing:
-            geomad = geomad.compute()
+        geomad = geomad.assign(stats).compute()
 
         # Add nodata as 0 to the count variable
         geomad["count"].odc.nodata = 0
@@ -270,15 +236,16 @@ class GeoMADSentinel1Processor(GeoMADProcessor):
 class GeoMADPostProcessor(Processor):
     def __init__(
         self,
-        vars: list[str] = [],
-        drop_vars: list[str] = [],
+        vars: list[str] | None = None,
+        drop_vars: list[str] | None = None,
         scale: float | None = None,
         offset: float | None = None,
         visual: bool = False,
         visual_min_dn: float = 0,
         visual_max_dn: float = 3000,
     ):
-        self._vars = [v for v in vars if v not in drop_vars]
+        drop = set(drop_vars or [])
+        self._vars = [v for v in (vars or []) if v not in drop]
         self._scale = scale
         self._offset = offset
         self._visual = visual
