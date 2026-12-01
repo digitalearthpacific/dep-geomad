@@ -140,7 +140,12 @@ def main(
     # data east of 180°. Use configure_rio (not configure_s3_access) so boto3
     # refreshes STS/IRSA credentials instead of freezing them at startup.
     log.info("Configuring S3 access")
-    configure_rio(cloud_defaults=True, aws={"requester_pays": True})
+    configure_rio(
+        cloud_defaults=True,
+        aws={"requester_pays": True},
+        GDAL_HTTP_MAX_RETRY="10",
+        GDAL_HTTP_RETRY_DELAY="2",
+    )
 
     client = boto3.client("s3")
 
@@ -226,7 +231,7 @@ def main(
         bands=bands,
         chunks=chunks,
         groupby="solar_day",
-        fail_on_error=False,
+        fail_on_error=True,
         **load_kwargs,
     )
 
