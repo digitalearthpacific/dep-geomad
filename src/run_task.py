@@ -12,7 +12,7 @@ from dep_tools.searchers import PystacSearcher
 from dep_tools.stac_utils import StacCreator
 from dep_tools.task import AwsStacTask as Task
 from dep_tools.writers import AwsDsCogWriter
-from odc.stac import configure_s3_access
+from odc.stac import configure_rio
 from typing_extensions import Annotated
 from utils import (
     GeoMADPostProcessor,
@@ -137,9 +137,10 @@ def main(
     # items for UTM zone 1's AV/AA squares (on the antimeridian) point at JP2s
     # in the requester-pays sentinel-s2-l2a bucket rather than public COGs.
     # Without it those reads are denied and skipped, leaving a strip with no
-    # data east of 180°. Has no effect on normal buckets or https COG reads.
+    # data east of 180°. Use configure_rio (not configure_s3_access) so boto3
+    # refreshes STS/IRSA credentials instead of freezing them at startup.
     log.info("Configuring S3 access")
-    configure_s3_access(cloud_defaults=True, requester_pays=True)
+    configure_rio(cloud_defaults=True, aws={"requester_pays": True})
 
     client = boto3.client("s3")
 
@@ -258,12 +259,32 @@ def main(
         else None
     )
 
+    run_parameters = {
+        "base_product": base_product,
+        "collection": collection,
+        "min_timesteps": processor.min_timesteps,
+        "decimated": decimated,
+        "all_bands": all_bands,
+        "visual": visual,
+    }
+    if scale is not None:
+        run_parameters["scale"] = scale
+    if offset is not None:
+        run_parameters["offset"] = offset
+    if base_product == "s2":
+        run_parameters["include_s2_jp2"] = include_s2_jp2
+        run_parameters["mask_filters"] = {
+            ", ".join(k) if isinstance(k, tuple) else k: v
+            for k, v in processor.mask_filters.items()
+        }
+
     # STAC making thing
     stac_creator = StacCreator(
         itempath=itempath,
         with_raster=True,
         asset_overrides=asset_overrides,
         processing=processing,
+        parameters=run_parameters,
     )
 
     post_processor = GeoMADPostProcessor(
