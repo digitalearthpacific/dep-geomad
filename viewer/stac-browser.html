@@ -78,6 +78,9 @@
   .dot.err { background: var(--bad); }
   .item .name { font-size: 12.5px; }
   .item .sub { color: var(--muted); font-size: 11px; }
+  .item .stac-link { margin-left: auto; flex: none; color: var(--muted); font-size: 11px; text-decoration: none;
+    border: 1px solid var(--line); border-radius: 7px; padding: 3px 8px; }
+  .item .stac-link:hover { color: var(--text); border-color: var(--accent); }
   .empty { color: var(--muted); font-size: 12px; padding: 12px 8px; }
   button { font: inherit; cursor: pointer; }
   .btn { border: 1px solid var(--line-strong); background: rgba(255,255,255,.05); color: var(--text);
@@ -285,6 +288,16 @@ async function listStacItems(loc, onPage) {
   return keys;
 }
 
+/** The URL of an item's own STAC JSON: its `self` link (stac-geoparquet rows and
+ *  JSON items), else, for a JSON item, the URL it was fetched from. */
+function stacItemUrl(item, baseUrl) {
+  const self = (item.links || []).find((l) => l.rel === "self")?.href;
+  if (self) return new URL(self, baseUrl).href;
+  return /\.json$/i.test(baseUrl) ? baseUrl : null;
+}
+/** Open a STAC item's JSON in the STAC Browser (https://browser.moregeo.it/). */
+const stacBrowserUrl = (url) => `https://browser.moregeo.it/external/${url.replace(/^https?:\/\//i, "")}`;
+
 /** A STAC item, from JSON or a stac-geoparquet row, as the map's item. */
 function toMapItem(item, baseUrl) {
   const asset = pickRgbAsset(item);
@@ -295,6 +308,7 @@ function toMapItem(item, baseUrl) {
   const dt = p.datetime || p.start_datetime || "";
   return {
     id: item.id, geometry, bounds, url: baseUrl, visible: true,
+    stacUrl: stacItemUrl(item, baseUrl),
     href: asset ? new URL(asset.href, baseUrl).href : null,
     cx: (bounds[0] + bounds[2]) / 2, cy: (bounds[1] + bounds[3]) / 2,
     datetime: dt instanceof Date ? dt.toISOString() : String(dt),
@@ -454,10 +468,12 @@ function renderList() {
   if (!rows.length) { list.innerHTML = `<div class="empty">${state.items.length ? "No items match that filter." : "No items loaded yet."}</div>`; return; }
   list.innerHTML = rows.slice(0, 2000).map((it) =>
     `<div class="item" data-id="${it.id}"><span class="dot"></span><div><div class="name mono">${tileLabel(it)}</div>` +
-    `<div class="sub">${it.href ? "RGB visual" : "no RGB asset"}${it.datetime ? " · " + it.datetime.slice(0, 10) : ""}</div></div></div>`).join("");
+    `<div class="sub">${it.href ? "RGB visual" : "no RGB asset"}${it.datetime ? " · " + it.datetime.slice(0, 10) : ""}</div></div>` +
+    (it.stacUrl ? `<a class="stac-link" href="${stacBrowserUrl(it.stacUrl)}" target="_blank" rel="noopener" title="Open this STAC Item in the STAC Browser">View STAC</a>` : "") +
+    `</div>`).join("");
   rows.slice(0, 2000).forEach((it) => markDot(it.id));
 }
-$("list").addEventListener("click", (e) => { const row = e.target.closest(".item"); if (row) focusItem(row.dataset.id); });
+$("list").addEventListener("click", (e) => { if (e.target.closest(".stac-link")) return; const row = e.target.closest(".item"); if (row) focusItem(row.dataset.id); });
 $("list").addEventListener("mouseover", (e) => { const row = e.target.closest(".item"); const id = row?.dataset.id ?? null; if (id !== state.hoverId) { state.hoverId = id; render(); } });
 $("search").addEventListener("input", (e) => { state.filter = e.target.value; renderList(); });
 $("tImg").addEventListener("change", (e) => { state.showImg = e.target.checked; updateVisible(); });
