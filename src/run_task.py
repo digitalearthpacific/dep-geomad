@@ -278,8 +278,12 @@ def main(
         run_parameters["offset"] = offset
     if base_product == "s2":
         run_parameters["include_s2_jp2"] = include_s2_jp2
+        # Format ops as strings ("opening(3)") rather than mixed [str, int]
+        # lists so Arrow / stac-geoparquet (rustac) can infer a homogeneous type.
         run_parameters["mask_filters"] = {
-            ", ".join(k) if isinstance(k, tuple) else k: v
+            ", ".join(k) if isinstance(k, tuple) else k: [
+                f"{op}({radius})" for op, radius in v
+            ]
             for k, v in processor.mask_filters.items()
         }
 
