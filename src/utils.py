@@ -1,3 +1,4 @@
+import dask
 import numpy as np
 import odc.geo.xr  # noqa: F401  registers the .odc accessor
 from datacube_compute import geomedian_with_mads
@@ -11,6 +12,9 @@ from odc.algo import mask_cleanup, erase_bad
 # (January 2022) on. Earth Search's COGs have it removed; the original JP2s don't.
 BOA_OFFSET = 1000
 BOA_OFFSET_BASELINE = 4.0
+
+CLEAR_FRACTION_SCALE = 0.0001
+CLEAR_FRACTION_NODATA = 65535
 
 
 def is_jp2(item) -> bool:
@@ -153,6 +157,26 @@ class GeoMADProcessor(Processor):
         )
 
 
+def _compute_clear_fraction(count: DataArray, total_count: DataArray) -> DataArray:
+    """Compute clear observation fraction (`count / total_count`) as uint16
+    scaled by 0.0001 (0..10000 -> 0.0..1.0), with nodata=65535 where
+    `total_count == 0`."""
+    c = count.values.astype("float64", copy=False)
+    t = total_count.values.astype("float64", copy=False)
+    valid = t > 0
+    out = np.full(c.shape, CLEAR_FRACTION_NODATA, dtype="uint16")
+    frac = np.clip(c[valid] / t[valid], 0.0, 1.0)
+    out[valid] = np.rint(frac / CLEAR_FRACTION_SCALE).astype("uint16")
+    result = count.copy(data=out)
+    result.attrs = {
+        k: v for k, v in count.attrs.items() if k not in ("nodata", "_FillValue")
+    }
+    result.odc.nodata = CLEAR_FRACTION_NODATA
+    result.attrs["scales"] = CLEAR_FRACTION_SCALE
+    result.attrs["offsets"] = 0.0
+    return result
+
+
 class GeoMADSentinel2Processor(GeoMADProcessor):
     def __init__(
         self,
@@ -187,15 +211,22 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
                 f"{xr.time.size} is less than {self.min_timesteps} timesteps"
             )
 
+        # Count valid (non-nodata) observations per pixel before cloud masking,
+        # evaluated in the same compute pass as the geomedian so `scl` is only
+        # read once.
+        total_count = (xr["scl"] != 0).sum(dim="time", dtype="uint16")
+
         xr = self._mask_clouds(xr)
 
         if len(self.drop_vars) > 0:
             xr = xr.drop_vars(self.drop_vars)
 
-        geomad = geomedian_with_mads(xr, **self.geomad_options).compute()
+        geomad_lazy = geomedian_with_mads(xr, **self.geomad_options)
+        geomad, total_count = dask.compute(geomad_lazy, total_count)
 
         # Add nodata as 0 to the count variable
         geomad["count"].odc.nodata = 0
+        geomad["clear_fraction"] = _compute_clear_fraction(geomad["count"], total_count)
 
         return geomad
 
@@ -299,6 +330,15 @@ class GeoMADPostProcessor(Processor):
                     xr[mad] = _quantize_mad_uint16(
                         xr[mad], scale=self._scale, already_scaled=already_scaled
                     )
+
+        if "count" in xr:
+            count = xr["count"].values
+            stac_props = dict(xr.attrs.get("stac_properties", {}))
+            stac_props["dep:zero_count_percent"] = round(
+                float((count == 0).mean() * 100), 3
+            )
+            stac_props["dep:mean_count"] = round(float(count.mean()), 2)
+            xr.attrs["stac_properties"] = stac_props
 
         if self._visual:
             # uint8 RGBA, with nodata (in red) transparent

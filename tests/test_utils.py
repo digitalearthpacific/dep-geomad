@@ -139,3 +139,79 @@ def test_postprocessor_scales_mads_and_writes_stac_scale_offset(tmp_path):
         with rasterio.open(stac_item.assets[band].href) as src:
             assert src.scales == (0.0001,)
             assert src.offsets == (0.0,)
+
+
+def test_compute_clear_fraction():
+    import numpy as np
+    import xarray as xr
+    from utils import (
+        CLEAR_FRACTION_NODATA,
+        CLEAR_FRACTION_SCALE,
+        _compute_clear_fraction,
+    )
+
+    count = xr.DataArray(np.array([[0, 0], [5, 10]], dtype="uint16"), dims=("y", "x"))
+    total = xr.DataArray(np.array([[0, 10], [10, 10]], dtype="uint16"), dims=("y", "x"))
+    cf = _compute_clear_fraction(count, total)
+
+    assert cf.dtype == np.uint16
+    assert cf.odc.nodata == CLEAR_FRACTION_NODATA
+    assert cf.attrs["scales"] == CLEAR_FRACTION_SCALE
+    assert cf.attrs["offsets"] == 0.0
+    assert cf.values.tolist() == [[CLEAR_FRACTION_NODATA, 0], [5000, 10000]]
+
+
+def test_s2_processor_outputs_clear_fraction():
+    import numpy as np
+    import pandas as pd
+    import xarray as xr
+
+    # 4 timesteps: pixel (0,0) always nodata (scl=0); pixel (0,1) 2/4 clear;
+    # pixel (1,0) 4/4 cloudy (scl=9); pixel (1,1) 4/4 clear (scl=4).
+    times = pd.date_range("2025-01-01", periods=4, freq="10D")
+    scl = np.array(
+        [
+            [[0, 4], [9, 4]],
+            [[0, 4], [9, 4]],
+            [[0, 9], [9, 4]],
+            [[0, 9], [9, 4]],
+        ],
+        dtype="uint8",
+    )
+    red = np.where(scl == 0, 0, 1000).astype("uint16")
+    blue = np.where(scl == 0, 0, 800).astype("uint16")
+    ds = xr.Dataset(
+        {
+            "scl": (("time", "y", "x"), scl),
+            "red": (("time", "y", "x"), red),
+            "blue": (("time", "y", "x"), blue),
+        },
+        coords={"time": times, "y": [0.0, 10.0], "x": [0.0, 10.0]},
+    )
+    for v in ("red", "blue"):
+        ds[v].odc.nodata = 0
+
+    proc = GeoMADSentinel2Processor(
+        min_timesteps=1,
+        mask_filters={"cloud high probability": []},
+        geomad_options={"num_threads": 1, "work_chunks": (2, 2), "maxiters": 10},
+    )
+    out = proc.process(ds.chunk({"time": 1}))
+
+    assert "clear_fraction" in out
+    assert out["clear_fraction"].values.tolist() == [[65535, 5000], [0, 10000]]
+
+
+def test_postprocessor_sets_zero_count_and_mean_count():
+    import numpy as np
+    import xarray as xr
+
+    ds = xr.Dataset(
+        {"count": (("y", "x"), np.array([[0, 10], [20, 30]], dtype="uint16"))},
+        attrs={"stac_properties": {"datetime": "2025-07-02T12:00:00Z"}},
+    )
+    out = GeoMADPostProcessor().process(ds)
+    props = out.attrs["stac_properties"]
+    assert props["datetime"] == "2025-07-02T12:00:00Z"
+    assert props["dep:zero_count_percent"] == 25.0
+    assert props["dep:mean_count"] == 15.0
