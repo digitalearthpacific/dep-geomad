@@ -14,6 +14,7 @@ from dep_tools.task import AwsStacTask as Task
 from dep_tools.writers import AwsDsCogWriter
 from odc.stac import configure_rio
 from typing_extensions import Annotated
+from stac_metadata import SENSOR_COMMON_PROPERTIES, build_asset_overrides
 from utils import (
     GeoMADPostProcessor,
     GeoMADSentinel2Processor,
@@ -260,11 +261,7 @@ def main(
 
     # A true colour image (uint8 RGBA, stretched 0-3000) is only made for S2
     visual = visual and base_product == "s2"
-    asset_overrides = (
-        {"visual": {"roles": ["visual"], "title": "True colour image"}}
-        if visual
-        else None
-    )
+    asset_overrides = build_asset_overrides(base_product, visual=visual)
 
     run_parameters = {
         "base_product": base_product,
@@ -296,6 +293,7 @@ def main(
         asset_overrides=asset_overrides,
         processing=processing,
         parameters=run_parameters,
+        thumbnail="visual" if visual else None,
     )
 
     post_processor = GeoMADPostProcessor(
@@ -304,6 +302,7 @@ def main(
         scale=scale,
         offset=offset,
         visual=visual,
+        extra_stac_properties=SENSOR_COMMON_PROPERTIES.get(base_product),
     )
 
     try:

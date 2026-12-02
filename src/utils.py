@@ -300,6 +300,7 @@ class GeoMADPostProcessor(Processor):
         visual: bool = False,
         visual_min_dn: float = 0,
         visual_max_dn: float = 3000,
+        extra_stac_properties: dict | None = None,
     ):
         drop = set(drop_vars or [])
         self._vars = [v for v in (vars or []) if v not in drop]
@@ -311,6 +312,9 @@ class GeoMADPostProcessor(Processor):
         # they don't change the stretch.
         self._visual_vmin = visual_min_dn
         self._visual_vmax = visual_max_dn
+        self._extra_stac_properties = (
+            dict(extra_stac_properties) if extra_stac_properties else {}
+        )
 
     def process(self, xr: Dataset):
         if len(self._vars) != 0:
@@ -338,6 +342,11 @@ class GeoMADPostProcessor(Processor):
                 float((count == 0).mean() * 100), 3
             )
             stac_props["dep:mean_count"] = round(float(count.mean()), 2)
+            xr.attrs["stac_properties"] = stac_props
+
+        if self._extra_stac_properties:
+            stac_props = dict(xr.attrs.get("stac_properties", {}))
+            stac_props.update(self._extra_stac_properties)
             xr.attrs["stac_properties"] = stac_props
 
         if self._visual:
