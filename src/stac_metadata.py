@@ -177,7 +177,9 @@ SENSOR_COMMON_PROPERTIES: dict[str, dict] = {
 
 def build_asset_overrides(base_product: str, visual: bool = False) -> dict[str, dict]:
     """Return per-asset STAC overrides (titles, roles, eo:bands) for a GeoMAD run."""
-    overrides: dict[str, dict] = {k: dict(v) for k, v in COMMON_DERIVED_METADATA.items()}
+    overrides: dict[str, dict] = {
+        k: dict(v) for k, v in COMMON_DERIVED_METADATA.items()
+    }
     if base_product == "s2":
         for k, v in S2_ASSET_METADATA.items():
             overrides[k] = dict(v)
