@@ -253,8 +253,10 @@ def main(
         drop_vars=drop_vars,
     )
 
-    # Custom writer so we write multithreaded
-    writer = AwsDsCogWriter(itempath, write_multithreaded=True)
+    # Custom writer so we write multithreaded with ZSTD + horizontal predictor
+    writer = AwsDsCogWriter(
+        itempath, write_multithreaded=True, compress="zstd", predictor=2
+    )
 
     # A true colour image (uint8 RGBA, stretched 0-3000) is only made for S2
     visual = visual and base_product == "s2"
