@@ -4,7 +4,7 @@ from datacube_compute import geomedian_with_mads
 from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.loaders import OdcLoader
 from dep_tools.processors import Processor
-from xarray import Dataset
+from xarray import DataArray, Dataset
 from odc.algo import mask_cleanup, erase_bad
 
 # ESA adds 1000 to Sentinel-2 L2A reflectance from processing baseline 04.00
@@ -233,6 +233,32 @@ class GeoMADSentinel1Processor(GeoMADProcessor):
         return geomad
 
 
+MAD_NODATA = 65535
+
+
+def _quantize_mad_uint16(
+    da: DataArray, scale: float, already_scaled: bool
+) -> DataArray:
+    """Quantize a float MAD band to uint16 with nodata=65535 and scale/offset attrs.
+
+    `emad` is already in digital-number units (1/scale of reflectance), while
+    `smad` and `bcmad` are dimensionless [0, 1] floats that need dividing by `scale`.
+    """
+    vals = da.values.astype("float64", copy=False)
+    valid = np.isfinite(vals)
+    scaled = vals if already_scaled else vals / scale
+    out = np.full(vals.shape, MAD_NODATA, dtype="uint16")
+    out[valid] = np.clip(np.rint(scaled[valid]), 0, MAD_NODATA - 1).astype("uint16")
+    result = da.copy(data=out)
+    result.attrs = {
+        k: v for k, v in da.attrs.items() if k not in ("nodata", "_FillValue")
+    }
+    result.odc.nodata = MAD_NODATA
+    result.attrs["scales"] = scale
+    result.attrs["offsets"] = 0.0
+    return result
+
+
 class GeoMADPostProcessor(Processor):
     def __init__(
         self,
@@ -262,6 +288,17 @@ class GeoMADPostProcessor(Processor):
                     xr[var].attrs["scales"] = self._scale
                 if self._offset is not None:
                     xr[var].attrs["offsets"] = self._offset
+
+        if self._scale is not None:
+            for mad, already_scaled in (
+                ("emad", True),
+                ("smad", False),
+                ("bcmad", False),
+            ):
+                if mad in xr:
+                    xr[mad] = _quantize_mad_uint16(
+                        xr[mad], scale=self._scale, already_scaled=already_scaled
+                    )
 
         if self._visual:
             # uint8 RGBA, with nodata (in red) transparent
