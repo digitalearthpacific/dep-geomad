@@ -15,6 +15,7 @@ BOA_OFFSET_BASELINE = 4.0
 
 CLEAR_FRACTION_SCALE = 0.0001
 CLEAR_FRACTION_NODATA = 65535
+COUNT_NODATA = 65535
 
 
 def is_jp2(item) -> bool:
@@ -224,9 +225,21 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
         geomad_lazy = geomedian_with_mads(xr, **self.geomad_options)
         geomad, total_count = dask.compute(geomad_lazy, total_count)
 
-        # Add nodata as 0 to the count variable
-        geomad["count"].odc.nodata = 0
         geomad["clear_fraction"] = _compute_clear_fraction(geomad["count"], total_count)
+
+        # Mark pixels with no source observations (total_count == 0) as nodata
+        # (65535) so observed-but-100%-cloudy pixels remain valid 0s.
+        count_vals = np.where(
+            total_count.values > 0, geomad["count"].values, COUNT_NODATA
+        ).astype("uint16")
+        count_da = geomad["count"].copy(data=count_vals)
+        count_da.attrs = {
+            k: v
+            for k, v in geomad["count"].attrs.items()
+            if k not in ("nodata", "_FillValue")
+        }
+        count_da.odc.nodata = COUNT_NODATA
+        geomad["count"] = count_da
 
         return geomad
 
@@ -258,8 +271,8 @@ class GeoMADSentinel1Processor(GeoMADProcessor):
         # Append the computed statistics to the geomad output
         geomad = geomad.assign(stats).compute()
 
-        # Add nodata as 0 to the count variable
-        geomad["count"].odc.nodata = 0
+        # Use 65535 as nodata so valid 0 counts aren't masked out
+        geomad["count"].odc.nodata = COUNT_NODATA
 
         return geomad
 
@@ -337,11 +350,20 @@ class GeoMADPostProcessor(Processor):
 
         if "count" in xr:
             count = xr["count"].values
+            nodata = xr["count"].odc.nodata
+            valid = (
+                count != nodata
+                if nodata is not None
+                else np.ones(count.shape, dtype=bool)
+            )
+            no_clear = (count == 0) | (~valid)
             stac_props = dict(xr.attrs.get("stac_properties", {}))
             stac_props["dep:zero_count_percent"] = round(
-                float((count == 0).mean() * 100), 3
+                float(no_clear.mean() * 100), 3
             )
-            stac_props["dep:mean_count"] = round(float(count.mean()), 2)
+            stac_props["dep:mean_count"] = (
+                round(float(count[valid].mean()), 2) if valid.any() else 0.0
+            )
             xr.attrs["stac_properties"] = stac_props
 
         if self._extra_stac_properties:
