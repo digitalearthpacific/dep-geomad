@@ -200,6 +200,9 @@ def test_s2_processor_outputs_clear_fraction():
 
     assert "clear_fraction" in out
     assert out["clear_fraction"].values.tolist() == [[65535, 5000], [0, 10000]]
+    # Outside-swath pixel (0,0) gets nodata=65535; 100%-cloudy pixel (1,0) stays valid 0
+    assert out["count"].odc.nodata == 65535
+    assert out["count"].values.tolist() == [[65535, 2], [0, 4]]
 
 
 def test_postprocessor_sets_zero_count_and_mean_count():
@@ -207,11 +210,14 @@ def test_postprocessor_sets_zero_count_and_mean_count():
     import xarray as xr
 
     ds = xr.Dataset(
-        {"count": (("y", "x"), np.array([[0, 10], [20, 30]], dtype="uint16"))},
+        {"count": (("y", "x"), np.array([[65535, 0], [10, 20]], dtype="uint16"))},
         attrs={"stac_properties": {"datetime": "2025-07-02T12:00:00Z"}},
     )
+    ds["count"].odc.nodata = 65535
     out = GeoMADPostProcessor().process(ds)
     props = out.attrs["stac_properties"]
     assert props["datetime"] == "2025-07-02T12:00:00Z"
-    assert props["dep:zero_count_percent"] == 25.0
-    assert props["dep:mean_count"] == 15.0
+    # Both nodata (65535) and cloudy-zero (0) have no clear data -> 2/4 = 50%
+    assert props["dep:zero_count_percent"] == 50.0
+    # mean_count excludes nodata (65535): mean([0, 10, 20]) = 10.0
+    assert props["dep:mean_count"] == 10.0
