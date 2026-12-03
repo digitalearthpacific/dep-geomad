@@ -209,6 +209,16 @@ def main(
     ] = False,
     use_collection_one: Annotated[bool, typer.Option()] = False,
 ) -> None:
+    # Makes a list no matter what (validate before fetching tile/GADM geodata)
+    years = years.split("-")
+    if len(years) == 2:
+        years = [str(y) for y in range(int(years[0]), int(years[1]) + 1)]
+    elif len(years) > 2:
+        raise ValueError(f"{'-'.join(years)} is not a valid value for --years")
+
+    if limit is not None:
+        limit = int(limit)
+
     country_codes = None if regions.upper() == "ALL" else regions.split(",")
 
     # Use pre-computed tile list for the common ALL/300km case
@@ -220,16 +230,6 @@ def main(
         )
     else:
         tiles = get_tiles(country_codes=None, buffer_distance=tile_buffer_kms * 1000)
-
-    if limit is not None:
-        limit = int(limit)
-
-    # Makes a list no matter what
-    years = years.split("-")
-    if len(years) == 2:
-        years = [str(y) for y in range(int(years[0]), int(years[1]) + 1)]
-    elif len(years) > 2:
-        raise ValueError(f"{'-'.join(years)} is not a valid value for --years")
 
     tasks = [
         {
