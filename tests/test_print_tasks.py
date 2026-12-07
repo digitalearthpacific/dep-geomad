@@ -71,7 +71,7 @@ def test_main_check_stac_does_not_skip_s3_check_when_limited(monkeypatch, capsys
     )
 
     out = json.loads(capsys.readouterr().out)
-    assert out == [{"tile-id": "5,99", "year": "2024", "version": "1.0.0"}]
+    assert out == [{"tile-id": "5,99", "year": "2024--P1Y", "version": "1.0.0"}]
 
 
 def test_has_stac_data_reuses_client_and_supports_c1(monkeypatch):
@@ -96,9 +96,13 @@ def test_has_stac_data_reuses_client_and_supports_c1(monkeypatch):
         delattr(print_tasks._STAC_CLIENTS, "clients")
 
     with patch.object(print_tasks, "bbox_across_180", return_value=[0, 0, 1, 1]):
-        print_tasks._has_stac_data((68, 18), 2024, "s2", use_collection_one=False)
-        print_tasks._has_stac_data((69, 18), 2024, "s2", use_collection_one=True)
+        print_tasks._has_stac_data(
+            (68, 18), "2024--P1Y", "s2", use_collection_one=False
+        )
+        print_tasks._has_stac_data((69, 18), "2024--P1Y", "s2", use_collection_one=True)
 
     assert len(opened) == 1
     assert search_calls[0]["collections"] == ["sentinel-2-l2a"]
+    assert search_calls[0]["datetime"] == "2024"
     assert search_calls[1]["collections"] == ["sentinel-2-c1-l2a"]
+    assert search_calls[1]["datetime"] == "2024"

@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime as DateTime, timezone
 import json
 from logging import INFO, Formatter, Logger, LogRecord, StreamHandler, getLogger
+import re
 
 import boto3
 import typer
@@ -81,6 +82,18 @@ def get_logger(region_code: str) -> Logger:
     log.setLevel(INFO)
     log.propagate = False
     return log
+
+
+def _parse_tile_id(tile_id: str) -> tuple[int, ...]:
+    """Parse a comma- or underscore-separated tile ID into an integer tuple."""
+    return tuple(int(i) for i in re.split(r"[,_]", tile_id))
+
+
+def _normalize_period(datetime: str) -> str:
+    """Normalize a bare 4-digit year (e.g. '2025') to odc-stats '2025--P1Y'."""
+    if re.fullmatch(r"\d{4}", datetime):
+        return f"{datetime}--P1Y"
+    return datetime
 
 
 @dataclass
@@ -253,9 +266,11 @@ def main(
     log = get_logger(tile_id)
     log.info("Starting processing.")
 
+    period = _normalize_period(datetime)
+
     product = _configure_product(
         base_product=base_product,
-        datetime=datetime,
+        datetime=period,
         xy_chunk_size=xy_chunk_size,
         all_bands=all_bands,
         include_s2_jp2=include_s2_jp2,
@@ -264,7 +279,7 @@ def main(
     )
 
     log.info("Running at 10 m")
-    tile_index = tuple(int(i) for i in tile_id.split(","))
+    tile_index = _parse_tile_id(tile_id)
     geobox = PACIFIC_GRID_10.tile_geobox(tile_index)
     if decimated:
         log.warning("Running at 1/10th resolution")
@@ -286,13 +301,13 @@ def main(
         sensor=base_product,
         dataset_id="geomad",
         version=version,
-        time=datetime,
+        time=period,
         # Empty string (e.g. an unset Argo parameter) means use the default
         full_path_prefix=(
             public_url_prefix.rstrip("/") + "/" if public_url_prefix else None
         ),
     )
-    stac_document = itempath.stac_path(tile_id)
+    stac_document = itempath.stac_path(tile_index)
 
     if not overwrite and object_exists(
         output_bucket, stac_document, client=boto3.client("s3")
@@ -376,7 +391,7 @@ def main(
                 logger=log,
                 post_processor=post_processor,
                 stac_creator=stac_creator,
-                period=datetime,
+                period=period,
             ).run()
     except EmptyCollectionError:
         log.info("No items found for this tile")

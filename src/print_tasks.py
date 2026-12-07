@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import product
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import Annotated, Optional
@@ -37,9 +38,9 @@ _STAC_CLIENTS = threading.local()
 def _parse_years(years: str) -> list[str]:
     parts = years.split("-")
     if len(parts) == 1:
-        return parts
+        return [f"{parts[0]}--P1Y"]
     if len(parts) == 2:
-        return [str(y) for y in range(int(parts[0]), int(parts[1]) + 1)]
+        return [f"{y}--P1Y" for y in range(int(parts[0]), int(parts[1]) + 1)]
     raise ValueError(f"{years} is not a valid value for --years")
 
 
@@ -119,7 +120,8 @@ def _has_stac_data(tile_index, year, base_product, use_collection_one=False):
     bbox = bbox_across_180(geobox)
     bboxes = bbox if isinstance(bbox, tuple) else (bbox,)
     client = _get_stac_client(settings["catalog"])
-    search_kwargs = dict(collections=collections, datetime=str(year), max_items=1)
+    stac_datetime = str(year).removesuffix("--P1Y")
+    search_kwargs = dict(collections=collections, datetime=stac_datetime, max_items=1)
     return any(
         len(list(client.search(bbox=b, **search_kwargs).items())) > 0 for b in bboxes
     )
@@ -159,7 +161,7 @@ def _filter_non_existing_tasks(
             time=str(task["year"]),
             full_path_prefix=full_path_prefix,
         )
-        stac_path = itempath.stac_path(task["tile-id"].split(","))
+        stac_path = itempath.stac_path(re.split(r"[,_]", task["tile-id"]))
         if output_prefix is not None:
             stac_path = f"{output_prefix}/{stac_path}"
         return not object_exists(output_bucket, stac_path, client=thread_local.client)
@@ -172,7 +174,7 @@ def _filter_stac(tasks, base_product, limit, use_collection_one=False):
     return _filter_concurrent(
         tasks,
         lambda task: _has_stac_data(
-            tuple(int(i) for i in task["tile-id"].split(",")),
+            tuple(int(i) for i in re.split(r"[,_]", task["tile-id"])),
             task["year"],
             base_product,
             use_collection_one,
