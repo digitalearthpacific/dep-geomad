@@ -247,12 +247,17 @@ def main(
     )
 
     # Sentinel-2 needs the JP2 offset fix (see Sentinel2Loader)
-    loader = (Sentinel2Loader if base_product == "s2" else OdcLoader)(
+    loader_kwargs = dict(
         bands=bands,
         chunks=chunks,
         groupby="solar_day",
         fail_on_error=True,
         **load_kwargs,
+    )
+    loader = (
+        Sentinel2Loader(log=log, **loader_kwargs)
+        if base_product == "s2"
+        else OdcLoader(**loader_kwargs)
     )
 
     geomad_options = dict(
