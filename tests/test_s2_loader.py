@@ -6,10 +6,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from dep_tools.exceptions import EmptyCollectionError  # noqa: E402
 from dep_tools.loaders import OdcLoader  # noqa: E402
 from utils import (  # noqa: E402
     Sentinel2Loader,
@@ -79,3 +81,18 @@ def test_exclude_jp2(monkeypatch):
     assert is_jp2(jp2) and not is_jp2(cog)
     Sentinel2Loader(include_jp2=False).load([cog, jp2])
     assert loaded == [[cog]]
+
+
+def test_skips_items_without_red(monkeypatch):
+    loaded = []
+    monkeypatch.setattr(
+        OdcLoader, "load", lambda self, items, areas=None: loaded.append(items)
+    )
+    cog = _item("https://b/B04.tif", "05.11")
+    broken = SimpleNamespace(
+        assets={}, id="bad", get_self_href=lambda: None, properties={}
+    )
+    Sentinel2Loader().load([cog, broken])
+    assert loaded == [[cog]]
+    with pytest.raises(EmptyCollectionError):
+        Sentinel2Loader().load([broken])

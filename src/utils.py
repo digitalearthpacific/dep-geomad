@@ -1,3 +1,5 @@
+from logging import Logger, getLogger
+
 import dask
 import numpy as np
 import odc.geo.xr  # noqa: F401  registers the .odc accessor
@@ -74,15 +76,26 @@ class Sentinel2Loader(OdcLoader):
 
     Args:
         include_jp2: Set to False to leave the JP2-only scenes out altogether.
+        log: Logger for warnings about skipped items.
         **kwargs: Passed to :class:`OdcLoader`.
     """
 
-    def __init__(self, include_jp2: bool = True, **kwargs):
+    def __init__(self, include_jp2: bool = True, log: Logger | None = None, **kwargs):
         super().__init__(**kwargs)
         self._include_jp2 = include_jp2
+        self._log = log if log is not None else getLogger("GEOMAD")
 
     def load(self, items, areas=None):
         items = list(items)
+        broken = [i for i in items if "red" not in i.assets]
+        if broken:
+            for item in broken:
+                self._log.warning(
+                    f"Skipping item {item.id} with no 'red' asset: {item.get_self_href()}"
+                )
+            items = [i for i in items if "red" in i.assets]
+            if not items:
+                raise EmptyCollectionError("No items with a 'red' asset")
         if not self._include_jp2:
             items = [i for i in items if not is_jp2(i)]
             if not items:
