@@ -190,6 +190,7 @@ const WMTS_TILES = "https://ows.prod.digitalearthpacific.io/wmts?service=WMTS&re
   "&layer=dep_s2_geomad&style=simple_rgb&format=image/png&tilematrixset=WholeWorld_WebMercator" +
   "&tilematrix={z}&tilerow={y}&tilecol={x}";
 const MAX_IMAGERY = 160;      // most COG layers drawn at once
+const MIN_COG_ZOOM = 8;       // only fetch/render COG imagery at or above this zoom level
 const OPEN_CONCURRENCY = 8;   // COG header reads in flight
 const ITEM_CONCURRENCY = 12;  // STAC item fetches in flight (6 per host, over 2 hosts)
 
@@ -385,6 +386,13 @@ function pumpOpens() {
 
 function updateVisible() {
   if (!state.items.length) return;
+  const zoom = map.getZoom();
+  if (zoom < MIN_COG_ZOOM) {
+    state.visibleIds = new Set();
+    hint(state.showImg ? `Zoom in to level ${MIN_COG_ZOOM}+ to load COG imagery (currently ${zoom.toFixed(1)})` : "");
+    render();
+    return;
+  }
   const b = map.getBounds();
   let w = b.getWest(), e = b.getEast();
   const s = b.getSouth(), n = b.getNorth();
