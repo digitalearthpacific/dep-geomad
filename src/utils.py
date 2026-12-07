@@ -7,8 +7,8 @@ from datacube_compute import geomedian_with_mads
 from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.loaders import OdcLoader
 from dep_tools.processors import Processor
+from odc.algo import erase_bad, mask_cleanup
 from xarray import DataArray, Dataset
-from odc.algo import mask_cleanup, erase_bad
 
 # ESA adds 1000 to Sentinel-2 L2A reflectance from processing baseline 04.00
 # (January 2022) on. Earth Search's COGs have it removed; the original JP2s don't.
@@ -16,8 +16,33 @@ BOA_OFFSET = 1000
 BOA_OFFSET_BASELINE = 4.0
 
 CLEAR_FRACTION_SCALE = 0.0001
-CLEAR_FRACTION_NODATA = 65535
-COUNT_NODATA = 65535
+UINT16_NODATA = 65535
+CLEAR_FRACTION_NODATA = UINT16_NODATA
+COUNT_NODATA = UINT16_NODATA
+MAD_NODATA = UINT16_NODATA
+
+SCL_VALUES = {
+    "saturated or defective": 1,
+    "cloud shadows": 3,
+    "cloud medium probability": 8,
+    "cloud high probability": 9,
+    "thin cirrus": 10,
+}
+
+DEFAULT_S2_MASK_FILTERS = {
+    "saturated or defective": [],
+    ("cloud medium probability", "cloud high probability"): [
+        ["opening", 3],
+        ["closing", 3],
+        ["dilation", 3],
+    ],
+}
+
+DEFAULT_GEOMAD_OPTIONS = {
+    "num_threads": 4,
+    "work_chunks": (1000, 1000),
+    "maxiters": 1000,
+}
 
 
 def is_jp2(item) -> bool:
@@ -113,37 +138,71 @@ class Sentinel2Loader(OdcLoader):
 
 
 def mask_clouds(xr: Dataset, mask_filters: dict) -> Dataset:
-    """Takes a dictionary of value to a list of functions to mask that value in the scl
-    band of the input xarray. Do this in the Datacubey way...
-
-    Example mask_filters: {"cloud shadows":[["dilation", 5]], "cloud medium probability":[["opening", 5], ["dilation", 5]], "cloud high probability":[["opening", 5], ["dilation", 5]], "thin cirrus":[["dilation", 5]]}
-    """
-    SCL_VALUE_LOOKUP = {
-        "saturated or defective": 1,
-        "cloud shadows": 3,
-        "cloud medium probability": 8,
-        "cloud high probability": 9,
-        "thin cirrus": 10,
-    }
-
+    """Mask nodata and configured SCL classes (with optional morphological
+    cleanup) from `xr`."""
     scl = xr["scl"]
-
-    # Maintain nodata (0)
     mask = scl == 0
-    assert mask.dtype == bool, f"mask dtype is {mask.dtype}, expected bool"
 
-    # For each value, apply the list of functions to mask that value in the scl band
-    for value, operation in mask_filters.items():
-        if isinstance(value, tuple):
-            to_mask = scl.isin([SCL_VALUE_LOOKUP[v] for v in value])
+    for label, ops in mask_filters.items():
+        if isinstance(label, tuple):
+            to_mask = scl.isin([SCL_VALUES[v] for v in label])
         else:
-            to_mask = scl == SCL_VALUE_LOOKUP[value]
-        # make sure we're still using ints
-        assert to_mask.dtype == bool, f"to_mask dtype is {to_mask.dtype}, expected bool"
-        next_mask = mask_cleanup(to_mask, operation) if operation else to_mask
-        mask = mask | next_mask
+            to_mask = scl == SCL_VALUES[label]
+        mask = mask | (mask_cleanup(to_mask, ops) if ops else to_mask)
 
     return erase_bad(xr, mask)
+
+
+def _as_uint16_band(
+    template: DataArray,
+    data: np.ndarray,
+    nodata: int = UINT16_NODATA,
+    scale: float | None = None,
+    offset: float | None = None,
+) -> DataArray:
+    """Wrap a uint16 array with `template`'s coords/dims, clean nodata, and
+    optional scale/offset attrs."""
+    result = template.copy(data=data.astype("uint16", copy=False))
+    result.attrs = {
+        k: v for k, v in template.attrs.items() if k not in ("nodata", "_FillValue")
+    }
+    result.odc.nodata = nodata
+    if scale is not None:
+        result.attrs["scales"] = scale
+    if offset is not None:
+        result.attrs["offsets"] = offset
+    return result
+
+
+def _compute_clear_fraction(count: DataArray, total_count: DataArray) -> DataArray:
+    """Compute clear observation fraction (`count / total_count`) as uint16
+    scaled by 0.0001 (0..10000 -> 0.0..1.0), with nodata=65535 where
+    `total_count == 0`."""
+    c = count.values.astype("float64", copy=False)
+    t = total_count.values.astype("float64", copy=False)
+    valid = t > 0
+    out = np.full(c.shape, CLEAR_FRACTION_NODATA, dtype="uint16")
+    frac = np.clip(c[valid] / t[valid], 0.0, 1.0)
+    out[valid] = np.rint(frac / CLEAR_FRACTION_SCALE).astype("uint16")
+    return _as_uint16_band(
+        count, out, nodata=CLEAR_FRACTION_NODATA, scale=CLEAR_FRACTION_SCALE, offset=0.0
+    )
+
+
+def _quantize_mad_uint16(
+    da: DataArray, scale: float, already_scaled: bool
+) -> DataArray:
+    """Quantize a float MAD band to uint16 with nodata=65535 and scale/offset attrs.
+
+    `emad` is already in digital-number units (1/scale of reflectance), while
+    `smad` and `bcmad` are dimensionless [0, 1] floats that need dividing by `scale`.
+    """
+    vals = da.values.astype("float64", copy=False)
+    valid = np.isfinite(vals)
+    scaled = vals if already_scaled else vals / scale
+    out = np.full(vals.shape, MAD_NODATA, dtype="uint16")
+    out[valid] = np.clip(np.rint(scaled[valid]), 0, MAD_NODATA - 1).astype("uint16")
+    return _as_uint16_band(da, out, nodata=MAD_NODATA, scale=scale, offset=0.0)
 
 
 class GeoMADProcessor(Processor):
@@ -160,35 +219,21 @@ class GeoMADProcessor(Processor):
         self.geomad_options = (
             dict(geomad_options)
             if geomad_options is not None
-            else {"num_threads": 4, "work_chunks": (1000, 1000), "maxiters": 1000}
+            else dict(DEFAULT_GEOMAD_OPTIONS)
         )
         self.drop_vars = list(drop_vars) if drop_vars is not None else []
 
+    def _prepare_input(self, xr: Dataset) -> Dataset:
+        if xr.time.size < self.min_timesteps:
+            raise EmptyCollectionError(
+                f"{xr.time.size} is less than {self.min_timesteps} timesteps"
+            )
+        return xr.drop_vars(self.drop_vars) if self.drop_vars else xr
+
     def process(self, xr: Dataset) -> Dataset:
-        # Raise an exception because this does nothing
         raise NotImplementedError(
             "GeoMADProcessor is an abstract class. Use GeoMADSentinel1Processor or GeoMADSentinel2Processor instead."
         )
-
-
-def _compute_clear_fraction(count: DataArray, total_count: DataArray) -> DataArray:
-    """Compute clear observation fraction (`count / total_count`) as uint16
-    scaled by 0.0001 (0..10000 -> 0.0..1.0), with nodata=65535 where
-    `total_count == 0`."""
-    c = count.values.astype("float64", copy=False)
-    t = total_count.values.astype("float64", copy=False)
-    valid = t > 0
-    out = np.full(c.shape, CLEAR_FRACTION_NODATA, dtype="uint16")
-    frac = np.clip(c[valid] / t[valid], 0.0, 1.0)
-    out[valid] = np.rint(frac / CLEAR_FRACTION_SCALE).astype("uint16")
-    result = count.copy(data=out)
-    result.attrs = {
-        k: v for k, v in count.attrs.items() if k not in ("nodata", "_FillValue")
-    }
-    result.odc.nodata = CLEAR_FRACTION_NODATA
-    result.attrs["scales"] = CLEAR_FRACTION_SCALE
-    result.attrs["offsets"] = 0.0
-    return result
 
 
 class GeoMADSentinel2Processor(GeoMADProcessor):
@@ -205,21 +250,10 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
         self.mask_filters = (
             dict(mask_filters)
             if mask_filters is not None
-            else {
-                "saturated or defective": [],
-                ("cloud medium probability", "cloud high probability"): [
-                    ["opening", 3],
-                    ["closing", 3],
-                    ["dilation", 3],
-                ],
-            }
+            else dict(DEFAULT_S2_MASK_FILTERS)
         )
 
-    def _mask_clouds(self, xr: Dataset) -> Dataset:
-        return mask_clouds(xr, mask_filters=self.mask_filters)
-
     def process(self, xr: Dataset) -> Dataset:
-        # Raise an exception if there's not enough data
         if xr.time.size < self.min_timesteps:
             raise EmptyCollectionError(
                 f"{xr.time.size} is less than {self.min_timesteps} timesteps"
@@ -230,10 +264,8 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
         # read once.
         total_count = (xr["scl"] != 0).sum(dim="time", dtype="uint16")
 
-        xr = self._mask_clouds(xr)
-
-        if len(self.drop_vars) > 0:
-            xr = xr.drop_vars(self.drop_vars)
+        xr = mask_clouds(xr, mask_filters=self.mask_filters)
+        xr = self._prepare_input(xr)
 
         geomad_lazy = geomedian_with_mads(xr, **self.geomad_options)
         geomad, total_count = dask.compute(geomad_lazy, total_count)
@@ -244,76 +276,26 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
         # (65535) so observed-but-100%-cloudy pixels remain valid 0s.
         count_vals = np.where(
             total_count.values > 0, geomad["count"].values, COUNT_NODATA
-        ).astype("uint16")
-        count_da = geomad["count"].copy(data=count_vals)
-        count_da.attrs = {
-            k: v
-            for k, v in geomad["count"].attrs.items()
-            if k not in ("nodata", "_FillValue")
-        }
-        count_da.odc.nodata = COUNT_NODATA
-        geomad["count"] = count_da
-
+        )
+        geomad["count"] = _as_uint16_band(
+            geomad["count"], count_vals, nodata=COUNT_NODATA
+        )
         return geomad
 
 
 class GeoMADSentinel1Processor(GeoMADProcessor):
-    def __init__(self, **kwargs) -> None:
-        super(GeoMADSentinel1Processor, self).__init__(**kwargs)
-
     def process(self, xr: Dataset) -> Dataset:
-        # Raise an exception if there's not enough data
-        if xr.time.size < self.min_timesteps:
-            raise EmptyCollectionError(
-                f"{xr.time.size} is less than {self.min_timesteps} timesteps"
-            )
-
-        data = xr
-
-        if len(self.drop_vars) > 0:
-            data = data.drop_vars(self.drop_vars)
-
-        # First compute the mean and standard deviation
-        data = data.compute()  # Load into memory, so we only do it once
+        data = self._prepare_input(xr).compute()
         stats = {}
-        for var in ["vv", "vh"]:
+        for var in ("vv", "vh"):
             stats[f"mean_{var}"] = data[var].mean(dim="time", skipna=True)
             stats[f"stdev_{var}"] = data[var].std(dim="time", skipna=True)
-        geomad = geomedian_with_mads(data, **self.geomad_options)
 
-        # Append the computed statistics to the geomad output
-        geomad = geomad.assign(stats).compute()
-
-        # Use 65535 as nodata so valid 0 counts aren't masked out
+        geomad = (
+            geomedian_with_mads(data, **self.geomad_options).assign(stats).compute()
+        )
         geomad["count"].odc.nodata = COUNT_NODATA
-
         return geomad
-
-
-MAD_NODATA = 65535
-
-
-def _quantize_mad_uint16(
-    da: DataArray, scale: float, already_scaled: bool
-) -> DataArray:
-    """Quantize a float MAD band to uint16 with nodata=65535 and scale/offset attrs.
-
-    `emad` is already in digital-number units (1/scale of reflectance), while
-    `smad` and `bcmad` are dimensionless [0, 1] floats that need dividing by `scale`.
-    """
-    vals = da.values.astype("float64", copy=False)
-    valid = np.isfinite(vals)
-    scaled = vals if already_scaled else vals / scale
-    out = np.full(vals.shape, MAD_NODATA, dtype="uint16")
-    out[valid] = np.clip(np.rint(scaled[valid]), 0, MAD_NODATA - 1).astype("uint16")
-    result = da.copy(data=out)
-    result.attrs = {
-        k: v for k, v in da.attrs.items() if k not in ("nodata", "_FillValue")
-    }
-    result.odc.nodata = MAD_NODATA
-    result.attrs["scales"] = scale
-    result.attrs["offsets"] = 0.0
-    return result
 
 
 class GeoMADPostProcessor(Processor):
@@ -342,13 +324,12 @@ class GeoMADPostProcessor(Processor):
             dict(extra_stac_properties) if extra_stac_properties else {}
         )
 
-    def process(self, xr: Dataset):
-        if len(self._vars) != 0:
-            for var in self._vars:
-                if self._scale is not None:
-                    xr[var].attrs["scales"] = self._scale
-                if self._offset is not None:
-                    xr[var].attrs["offsets"] = self._offset
+    def process(self, xr: Dataset) -> Dataset:
+        for var in self._vars:
+            if self._scale is not None:
+                xr[var].attrs["scales"] = self._scale
+            if self._offset is not None:
+                xr[var].attrs["offsets"] = self._offset
 
         if self._scale is not None:
             for mad, already_scaled in (
@@ -361,6 +342,7 @@ class GeoMADPostProcessor(Processor):
                         xr[mad], scale=self._scale, already_scaled=already_scaled
                     )
 
+        stac_props = dict(xr.attrs.get("stac_properties", {}))
         if "count" in xr:
             count = xr["count"].values
             nodata = xr["count"].odc.nodata
@@ -370,18 +352,14 @@ class GeoMADPostProcessor(Processor):
                 else np.ones(count.shape, dtype=bool)
             )
             no_clear = (count == 0) | (~valid)
-            stac_props = dict(xr.attrs.get("stac_properties", {}))
             stac_props["dep:zero_count_percent"] = round(
                 float(no_clear.mean() * 100), 3
             )
             stac_props["dep:mean_count"] = (
                 round(float(count[valid].mean()), 2) if valid.any() else 0.0
             )
-            xr.attrs["stac_properties"] = stac_props
-
-        if self._extra_stac_properties:
-            stac_props = dict(xr.attrs.get("stac_properties", {}))
-            stac_props.update(self._extra_stac_properties)
+        stac_props.update(self._extra_stac_properties)
+        if stac_props:
             xr.attrs["stac_properties"] = stac_props
 
         if self._visual:
