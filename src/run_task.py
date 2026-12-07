@@ -241,8 +241,6 @@ def main(
 
         ProcessorClass = GeoMADSentinel1Processor
         chunks = dict(time=1, x=xy_chunk_size, y=xy_chunk_size)
-    else:
-        raise Exception(f"Base product {base_product} not supported")
 
     searcher = PystacSearcher(
         catalog=catalog, collections=[collection], datetime=datetime, **search_kwargs
