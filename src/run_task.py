@@ -1,4 +1,7 @@
-from logging import INFO, Formatter, Logger, StreamHandler, getLogger
+import json
+from datetime import datetime as DateTime
+from datetime import timezone
+from logging import INFO, Formatter, Logger, LogRecord, StreamHandler, getLogger
 
 import boto3
 import typer
@@ -54,20 +57,38 @@ S2_PROCESSING = {
 }
 
 
-def get_logger(region_code: str) -> Logger:
-    """Set up a simple logger"""
-    console = StreamHandler()
-    time_format = "%Y-%m-%d %H:%M:%S"
-    console.setFormatter(
-        Formatter(
-            fmt=f"%(asctime)s %(levelname)s ({region_code}):  %(message)s",
-            datefmt=time_format,
-        )
-    )
+class JsonFormatter(Formatter):
+    """Format log records as single-line JSON objects."""
 
+    def __init__(self, tile_id: str):
+        super().__init__()
+        self.tile_id = tile_id
+
+    def format(self, record: LogRecord) -> str:
+        entry = {
+            "timestamp": DateTime.fromtimestamp(
+                record.created, tz=timezone.utc
+            ).isoformat(timespec="milliseconds"),
+            "level": record.levelname,
+            "logger": record.name,
+            "tile_id": self.tile_id,
+            # getMessage() stringifies non-str messages, e.g. the lists dep-tools logs
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(entry, default=str)
+
+
+def get_logger(region_code: str) -> Logger:
+    """Set up a logger that emits one JSON object per line"""
     log = getLogger("GEOMAD")
-    log.addHandler(console)
+    if not log.handlers:
+        log.addHandler(StreamHandler())
+    for handler in log.handlers:
+        handler.setFormatter(JsonFormatter(tile_id=region_code))
     log.setLevel(INFO)
+    log.propagate = False
     return log
 
 
