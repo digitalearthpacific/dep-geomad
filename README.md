@@ -45,8 +45,8 @@ dep-print-tasks \
   --sensor s2 \
   --dataset-id geomad \
   --output-bucket dep-public-staging \
-  --source-stac-catalog https://earth-search.aws.element84.com/v1 \
-  --source-stac-collection sentinel-2-l2a
+  --check-stac-catalog https://earth-search.aws.element84.com/v1 \
+  --check-stac-collection sentinel-2-l2a
 ```
 
 ### Docker
