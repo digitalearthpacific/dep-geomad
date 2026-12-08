@@ -34,16 +34,19 @@ make run-one-s2
 
 ### Generate task lists (for Argo / batch runs)
 
-`src/print_tasks.py` outputs a JSON array of pending `{tile-id, year, version}` tasks, optionally skipping tiles whose STAC output already exists in S3 or that have no source scenes in STAC:
+Use `dep-print-tasks` from `dep-tools` to output a JSON array of pending `{tile-id, dt-period, version}` tasks, optionally skipping tiles whose STAC output already exists in S3 or that have no source scenes in STAC:
 
 ```bash
-python src/print_tasks.py \
-  --years 2024 \
+dep-print-tasks \
+  --years 2025 \
+  --frequency annual \
   --version 1.0.0 \
   --regions FJI \
-  --base-product s2 \
+  --sensor s2 \
+  --dataset-id geomad \
   --output-bucket dep-public-staging \
-  --check-stac
+  --check-stac-catalog https://earth-search.aws.element84.com/v1 \
+  --check-stac-collection sentinel-2-l2a
 ```
 
 ### Docker
