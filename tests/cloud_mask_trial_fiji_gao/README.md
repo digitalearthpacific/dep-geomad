@@ -169,19 +169,46 @@ the clear pixels and flip the RGB composite bright white), while the MAD bands
   the ridge to bright white (`p95 EMAD = 4595`).
 
 *(Note: `compare_masks.py` downsamples `fiji_gao` to ~25–30 m rather than
-`cloudsen12l2a`'s native 10 m training resolution, which may contribute to its
-under-detection of clouds on this chip. Inference itself took ~58 s on CPU for
-71 scenes, plus ~220 s to load all 12 bands from S3.)*
+`cloudsen12l2a`'s native 10 m training resolution — see the native 10 m check
+below, which completely reverses the EMAD result!)*
+
+### Native 10 m follow-up (`fiji_gao_10m_*.png`)
+
+Because `cloudsen12l2a` was trained on 10 m Sentinel-2 patches, we re-ran `new`
+vs `cloudsen12` (class 1 + `3,3,3` | `scl==1`) and `cloudsen12_thin` (classes
+1+2 + `3,3,3` | `scl==1`) at **native 10 m** on a `1001×1001` px (`10×10 km`)
+crop centered directly on Fiji Gao's cloudy central ridge (2025, 71 solar-day
+timesteps; ~60 s CPU inference):
+
+| Config (10 m crop) | Mean count | Median count | p05 count | Mean EMAD | p95 EMAD | Mean SMAD | p95 SMAD |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `new` | 25.41 | 26.0 | 14.0 | 405.5 | 736.3 | 0.0101 | 0.0199 |
+| `cloudsen12` (class 1, `3,3,3` \| `scl==1`) | 21.75 | 22.0 | 11.0 | **346.0** | **581.2** | **0.0089** | 0.0210 |
+| `cloudsen12_thin` (classes 1+2, `3,3,3` \| `scl==1`) | 20.07 | 20.0 | 10.0 | **323.6** | **519.1** | **0.0082** | 0.0219 |
+
+![10 m RGB, count, and EMAD diagnostics](fiji_gao_10m_diagnostics.png)
+
+**Result at 10 m**: complete reversal of the ~30 m EMAD result. At native 10 m,
+`cloudsen12l2a` **beats `new` by 21% in `p95 EMAD` (`581` vs `736`; `519` /
+−30% with thin cloud)** and visibly strips away almost all diffuse white ridge
+haze across ~98% of the scene while keeping the northeast coral reef intact.
+The only remaining blemish is ~6 small, sharp-edged yellow/white cloud-edge
+flecks on the highest, cloudiest peaks (where `count` is lowest).
 
 ## Conclusion
 
-`new` (combined SCL medium+high classes, `opening(3)->closing(3)->dilation(3)`
-morphology, saturated/defective unmorphed) remains the clear winner — not only
-in RGB cleanliness and compute cost, but **decisively in MAD quality** (`p95
-EMAD = 577` vs `1662–4595` for `cloudsen12l2a`) while doubling the clear
-observation count of `old` (`20.8` vs `10.3`). This trial also demonstrates why
-inspecting `count` and `emad`/`smad` alongside RGB is essential: a geometric
-median RGB can look clean while hiding severe cloud contamination in the MADs.
+- **For production 1.0.0 right now:** `new` (combined SCL medium+high classes,
+  `opening(3)->closing(3)->dilation(3)` morphology, saturated/defective
+  unmorphed) remains the practical choice — fast, zero ML compute overhead,
+  clean RGB without sharp color flecks, and double the clear observation count
+  of `old`.
+- **For a future v1.1 / v2.0 improvement:** `cloudsen12l2a` **at native 10 m**
+  genuinely beats SCL `new` on ridge haze and overall EMAD (−21% to −30%), but
+  **must** be run at native 10 m (downsampling to ~30 m broke its cloud
+  detection) and would need GPU or batched/tiled inference to be economical on
+  full `9600×9600` tiles (~100× more pixels than this chip). Combining
+  `new | cloudsen12` at 10 m is a promising next candidate if we revisit ML
+  cloud masking.
 
 Ideas not pursued, for a future trial:
 - **Elevation-dependent masking** — this region's residual contamination is
