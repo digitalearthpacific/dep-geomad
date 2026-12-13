@@ -172,43 +172,59 @@ the clear pixels and flip the RGB composite bright white), while the MAD bands
 `cloudsen12l2a`'s native 10 m training resolution — see the native 10 m check
 below, which completely reverses the EMAD result!)*
 
-### Native 10 m follow-up (`fiji_gao_10m_*.png`)
+### Native 10 m comparison — all 7 maskers (`fiji_gao_10m_*.png`)
 
-Because `cloudsen12l2a` was trained on 10 m Sentinel-2 patches, we re-ran `new`
-vs `cloudsen12` (class 1 + `3,3,3` | `scl==1`) and `cloudsen12_thin` (classes
-1+2 + `3,3,3` | `scl==1`) at **native 10 m** on a `1001×1001` px (`10×10 km`)
-crop centered directly on Fiji Gao's cloudy central ridge (2025, 71 solar-day
-timesteps; ~60 s CPU inference):
+Because `cloudsen12l2a` and `OmniCloudMask` were both trained at 10 m (whereas
+`compare_masks.py` downsamples `fiji_gao` to ~25–30 m), we re-ran **all 7
+masking configs** at **native 10 m** on a `1001×1001` px (`10×10 km`) crop
+centered directly on Fiji Gao's cloudy central ridge (2025, 71 solar-day
+timesteps), with `tmask` redesigned as a vectorized Zhu & Woodcock (2014)
+**asymmetric IRLS 3-term seasonal harmonic Tmask** on `blue`, `green`, and
+`swir16` (thresholding physical reflectance residuals `green - green_hat > 400
+DN` or `blue > 350 & swir16 > 300`, avoiding the cloud-contaminated MAD blowup
+of the earlier 2-pass heuristic):
 
-| Config (10 m crop) | Mean count | Median count | p05 count | Mean EMAD | p95 EMAD | Mean SMAD | p95 SMAD |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `new` | 25.41 | 26.0 | 14.0 | 405.5 | 736.3 | 0.0101 | 0.0199 |
-| `cloudsen12` (class 1, `3,3,3` \| `scl==1`) | 21.75 | 22.0 | 11.0 | **346.0** | **581.2** | **0.0089** | 0.0210 |
-| `cloudsen12_thin` (classes 1+2, `3,3,3` \| `scl==1`) | 20.07 | 20.0 | 10.0 | **323.6** | **519.1** | **0.0082** | 0.0219 |
+| Config (10 m ridge crop) | Mask time (s) | Mean count | Median count | p05 count | Mean EMAD | p95 EMAD | Mean SMAD | p95 SMAD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `old` | 3.5 | 16.32 | 15.0 | 9.0 | 757.0 | 3214.0 | 0.0201 | 0.0826 |
+| `new` | 7.6 | 27.59 | 28.0 | 17.0 | 501.4 | 996.3 | 0.0134 | 0.0296 |
+| `omni` | 39.3 | 21.92 | 22.0 | 11.0 | 372.4 | 600.4 | 0.0112 | 0.0277 |
+| `and` | 39.2 | 28.74 | 29.0 | 17.0 | 515.8 | 984.1 | 0.0137 | 0.0288 |
+| **`tmask` (IRLS harmonic)** | **28.5** | **17.37** | **17.0** | **8.0** | **192.6** | **304.6** | **0.0050** | **0.0119** |
+| `cloudsen12` (class 1) | 66.6 | 23.22 | 23.0 | 13.0 | 448.3 | 848.3 | 0.0105 | 0.0246 |
+| `cloudsen12_thin` (classes 1+2) | 66.7 | 21.54 | 21.0 | 12.0 | 433.0 | 881.2 | 0.0097 | 0.0262 |
 
-![10 m RGB, count, and EMAD diagnostics](fiji_gao_10m_diagnostics.png)
+![10 m all-maskers RGB, count, and EMAD diagnostics](fiji_gao_10m_diagnostics.png)
 
-**Result at 10 m**: complete reversal of the ~30 m EMAD result. At native 10 m,
-`cloudsen12l2a` **beats `new` by 21% in `p95 EMAD` (`581` vs `736`; `519` /
-−30% with thin cloud)** and visibly strips away almost all diffuse white ridge
-haze across ~98% of the scene while keeping the northeast coral reef intact.
-The only remaining blemish is ~6 small, sharp-edged yellow/white cloud-edge
-flecks on the highest, cloudiest peaks (where `count` is lowest).
+![10 m IRLS harmonic Tmask RGB](fiji_gao_10m_tmask.png)
+
+**Results at native 10 m**:
+- **`tmask` (vectorized asymmetric IRLS harmonic)** is the runaway winner on
+  Fiji Gao: **zero** visible cloud haze, **zero** yellow/magenta cloud-edge
+  flecks, **zero** nodata (`0.00%`), villages and the northeast coral reef
+  completely intact, and `p95 EMAD = 305` (**3.3× lower than `new`**, **2.8×
+  lower than `cloudsen12`**). It runs in pure NumPy (~28.5 s on CPU for 1M px ×
+  71 scenes — faster than both ML models, with zero extra bands or weights).
+- **Both ML models improved dramatically at 10 m** compared to ~30 m: `omni`
+  (`p95 EMAD = 600`, 39 s) and `cloudsen12` (`p95 EMAD = 848`, 67 s) both beat
+  `new` (`p95 EMAD = 996`) on diffuse ridge haze, though both still leave ~5–6
+  small sharp yellow/white flecks on the highest peaks.
+- **`old` (production baseline)** actually suffers severe rainbow/orange cloud
+  artifacts right across the ridge at native 10 m (`p95 EMAD = 3214`).
 
 ## Conclusion
 
-- **For production 1.0.0 right now:** `new` (combined SCL medium+high classes,
-  `opening(3)->closing(3)->dilation(3)` morphology, saturated/defective
-  unmorphed) remains the practical choice — fast, zero ML compute overhead,
-  clean RGB without sharp color flecks, and double the clear observation count
-  of `old`.
-- **For a future v1.1 / v2.0 improvement:** `cloudsen12l2a` **at native 10 m**
-  genuinely beats SCL `new` on ridge haze and overall EMAD (−21% to −30%), but
-  **must** be run at native 10 m (downsampling to ~30 m broke its cloud
-  detection) and would need GPU or batched/tiled inference to be economical on
-  full `9600×9600` tiles (~100× more pixels than this chip). Combining
-  `new | cloudsen12` at 10 m is a promising next candidate if we revisit ML
-  cloud masking.
+- **Resolution matters:** downsampling to ~30 m severely penalized both ML
+  models (`omni` and `cloudsen12l2a`) and masked how bad `old` is at 10 m.
+- **Vectorized asymmetric IRLS harmonic `tmask`** completely outperformed every
+  SCL and ML masker on Fiji Gao at 10 m while using only bands GeoMAD already
+  loads (`blue`, `green`, `swir16`) and no ML dependencies.
+- **Important next check before adopting `tmask` in production:** test on
+  bright atolls/reefs (`kiribati_tarawa`, `marshalls_atoll`), 6-monthly (`P6M`)
+  wet-season windows (fewer dates for a 3-term harmonic), and areas with real
+  surface change (deforestation/agriculture/tidal flats) to verify the 400 DN
+  green residual threshold doesn't mask genuine land-cover change or suppress
+  legitimate MAD signal.
 
 Ideas not pursued, for a future trial:
 - **Elevation-dependent masking** — this region's residual contamination is
