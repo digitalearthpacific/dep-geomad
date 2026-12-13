@@ -221,3 +221,129 @@ def test_postprocessor_sets_zero_count_and_mean_count():
     assert props["dep:zero_count_percent"] == 50.0
     # mean_count excludes nodata (65535): mean([0, 10, 20]) = 10.0
     assert props["dep:mean_count"] == 10.0
+
+
+def test_mask_halo_pixels():
+    from utils import DEFAULT_S2_MASK_FILTERS, _mask_halo_pixels
+
+    assert _mask_halo_pixels(DEFAULT_S2_MASK_FILTERS) == 15
+    assert _mask_halo_pixels({"saturated or defective": []}) == 0
+    assert _mask_halo_pixels({"cloud": [["dilation", 4], ["erosion", 2]]}) == 6
+
+
+def test_subtile_slices():
+    import numpy as np
+    import xarray as xr
+    from utils import _subtile_slices
+
+    # Dask-chunked 9600x9600 (6 chunks of 1600) -> 3 exact chunk-aligned subtiles
+    ds_dask = xr.Dataset({"a": (("y", "x"), np.zeros((48, 48), dtype="uint8"))}).chunk(
+        {"y": 8, "x": 8}
+    )
+    assert _subtile_slices(ds_dask, "y", 3) == [
+        slice(0, 16),
+        slice(16, 32),
+        slice(32, 48),
+    ]
+    assert _subtile_slices(ds_dask, "y", 1) == [slice(0, 48)]
+
+    # Single-chunk Dask array falls back to 1 slice
+    ds_single = xr.Dataset(
+        {"a": (("y", "x"), np.zeros((16, 16), dtype="uint8"))}
+    ).chunk({"y": 16, "x": 16})
+    assert _subtile_slices(ds_single, "y", 3) == [slice(0, 16)]
+
+    # In-memory NumPy array splits evenly
+    ds_np = xr.Dataset({"a": (("y", "x"), np.zeros((12, 12), dtype="uint8"))})
+    assert _subtile_slices(ds_np, "y", 3) == [
+        slice(0, 4),
+        slice(4, 8),
+        slice(8, 12),
+    ]
+
+
+def test_subtiles_bit_for_bit_equivalent_across_seams():
+    import numpy as np
+    import pandas as pd
+    import xarray as xr
+    from utils import DEFAULT_S2_MASK_FILTERS
+
+    rng = np.random.default_rng(42)
+    n_t, h, w = 6, 48, 48
+    times = pd.date_range("2025-01-01", periods=n_t, freq="ME")
+
+    # Start with clear vegetation (SCL=4) everywhere
+    scl = np.full((n_t, h, w), 4, dtype="uint8")
+    # Place clouds (8, 9), nodata (0), and saturated (1) directly on and
+    # within 1-15 px of the sub-tile seams at y=16, 32 and x=16, 32.
+    scl[0, 13:20, 13:20] = 9  # high cloud straddling (16, 16) seam
+    scl[1, 30:36, 14:22] = 8  # medium cloud straddling (32, 16) seam
+    scl[2, 15:18, 28:36] = 9  # cloud straddling (16, 32) seam
+    scl[3, 10:15, 31:34] = 8  # cloud within halo of y=16, straddling x=32
+    scl[4, 16, 16] = 1  # saturated pixel directly on seam
+    scl[5, 31:33, 31:33] = 0  # outside-swath nodata straddling (32, 32)
+    scl[:, 0:2, 0:2] = 0  # permanently outside swath
+
+    red = rng.integers(200, 2000, size=(n_t, h, w), dtype="uint16")
+    green = rng.integers(200, 2000, size=(n_t, h, w), dtype="uint16")
+    blue = rng.integers(200, 2000, size=(n_t, h, w), dtype="uint16")
+    for band in (red, green, blue):
+        band[scl == 0] = 0
+
+    ys = np.arange(h, dtype="float64") * -10.0 + 1000.0
+    xs = np.arange(w, dtype="float64") * 10.0 + 500.0
+    ds = xr.Dataset(
+        {
+            "scl": (("time", "y", "x"), scl),
+            "red": (("time", "y", "x"), red),
+            "green": (("time", "y", "x"), green),
+            "blue": (("time", "y", "x"), blue),
+        },
+        coords={"time": times, "y": ys, "x": xs},
+    ).odc.assign_crs("EPSG:3832")
+    for v in ("red", "green", "blue"):
+        ds[v].odc.nodata = 0
+
+    ds_chunked = ds.chunk({"time": 1, "y": 8, "x": 8})
+    geomad_opts = {"num_threads": 1, "work_chunks": (8, 8), "maxiters": 20}
+
+    out_1x1 = GeoMADSentinel2Processor(
+        min_timesteps=1,
+        mask_filters=DEFAULT_S2_MASK_FILTERS,
+        geomad_options=geomad_opts,
+        subtiles=(1, 1),
+    ).process(ds_chunked)
+
+    out_3x3 = GeoMADSentinel2Processor(
+        min_timesteps=1,
+        mask_filters=DEFAULT_S2_MASK_FILTERS,
+        geomad_options=geomad_opts,
+        subtiles=(3, 3),
+    ).process(ds_chunked)
+
+    assert set(out_3x3.data_vars) == set(out_1x1.data_vars)
+    assert out_3x3.odc.geobox == out_1x1.odc.geobox
+    for v in out_1x1.data_vars:
+        assert np.array_equal(
+            out_3x3[v].values, out_1x1[v].values, equal_nan=True
+        ), f"Mismatch in band {v}"
+        assert out_3x3[v].dtype == out_1x1[v].dtype
+        nd3, nd1 = out_3x3[v].odc.nodata, out_1x1[v].odc.nodata
+        assert (nd3 == nd1) or (
+            isinstance(nd3, float)
+            and isinstance(nd1, float)
+            and np.isnan(nd3)
+            and np.isnan(nd1)
+        )
+
+    # Verify post-processing (visual RGBA + MAD quantization + STAC props) matches
+    pp = GeoMADPostProcessor(
+        vars=["red", "green", "blue"], scale=0.0001, offset=0.0, visual=True
+    )
+    post_1x1 = pp.process(out_1x1.copy(deep=True))
+    post_3x3 = pp.process(out_3x3.copy(deep=True))
+    for v in post_1x1.data_vars:
+        assert np.array_equal(
+            post_3x3[v].values, post_1x1[v].values, equal_nan=True
+        ), f"Post-processed mismatch in {v}"
+    assert post_3x3.attrs["stac_properties"] == post_1x1.attrs["stac_properties"]

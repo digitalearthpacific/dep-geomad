@@ -262,6 +262,15 @@ def main(
         ),
     ] = True,
     use_collection_one: Annotated[bool, typer.Option()] = False,
+    subtiles: Annotated[
+        int,
+        typer.Option(
+            help=(
+                "Split Sentinel-2 tiles into N×N spatial sub-regions processed "
+                "sequentially to bound peak memory (1 disables)."
+            )
+        ),
+    ] = 3,
 ) -> None:
     log = get_logger(tile_id)
     log.info("Starting processing.")
@@ -325,11 +334,15 @@ def main(
     if offset is not None:
         geomad_options["offset"] = offset
 
-    processor = product.processor_cls(
+    processor_kwargs: dict = dict(
         geomad_options=geomad_options,
         min_timesteps=5,
         drop_vars=product.drop_vars,
     )
+    if base_product == "s2":
+        processor_kwargs["subtiles"] = (subtiles, subtiles)
+        processor_kwargs["log"] = log
+    processor = product.processor_cls(**processor_kwargs)
     writer = AwsDsCogWriter(
         itempath, write_multithreaded=True, compress="zstd", predictor=2
     )
