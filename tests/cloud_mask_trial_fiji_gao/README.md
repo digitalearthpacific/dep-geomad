@@ -135,26 +135,53 @@ which should separate cloud from bright terrain/haze much more reliably.
 
 ![cloudsen12](fiji_gao_cloudsen12.png)
 
-**Result**: dramatically cleaner than `omni` (0.00% nodata, 0.00% bright-white
-pixels) and noticeably reduces the diffuse whitish haze along the central and
-southwestern ridges compared to `new`, producing crisper forest greens over
-most of the scene. However, a handful of small, sharp-edged grey/magenta/yellow
-speckle artifacts appear in two clusters (upper-center and lower-right) where
-thick-cloud-only masking let thin cloud or saturated pixels through. Like
-`omni`, it is significantly slower than SCL-based masking (~4.5 min on CPU for
-this single ~1000×1000 chip) because it runs a 12-band deep-learning model on
-every timestep.
+**Result**: on RGB alone, `fiji_gao_cloudsen12.png` initially looks cleaner
+than `omni` and less hazy than `new` over parts of the ridge, with only two
+small clusters of sharp-edged grey/magenta/yellow speckles. **However,
+inspecting `count` and `emad`/`smad` alongside a class/morphology ablation
+reveals a major hidden failure:**
+
+| Config | Mean count | Median count | p05 count | Mean EMAD | p95 EMAD | Mean SMAD | p95 SMAD |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `old` | 10.34 | 9.0 | 4.0 | 229.8 | 488.0 | 0.0046 | 0.0143 |
+| `new` | 20.79 | 21.0 | 11.0 | 327.5 | 577.1 | 0.0084 | 0.0170 |
+| `cloudsen12` (class 1, `3,3,3`) | 23.35 | 23.0 | 14.0 | 664.2 | 2111.4 | 0.0156 | 0.0374 |
+| `cloudsen12_nospec` (class 1, no `opening(3)` + `scl==1`) | 23.14 | 23.0 | 13.0 | 670.5 | 2211.5 | 0.0157 | 0.0380 |
+| `cloudsen12_thin` (classes 1+2, no `opening(3)` + `scl==1`) | 19.82 | 19.0 | 11.0 | 520.2 | 1662.0 | 0.0112 | 0.0281 |
+| `cloudsen12_all` (classes 1+2+3, no `opening(3)` + `scl==1`) | 14.58 | 14.0 | 7.0 | 1052.1 | 4595.2 | 0.0138 | 0.0554 |
+
+![count and EMAD diagnostics](fiji_gao_diagnostics.png)
+
+Even for the cleanest RGB variant (`cloudsen12`), `p95 EMAD` is **3.7× higher**
+than `new` (`2111` vs `577`) and `p95 SMAD` is **2.2× higher** (`0.037` vs
+`0.017`) across the central ridge. That means `cloudsen12l2a` is missing a
+large number of bright clouds over the ridge; the geometric median hides most
+of them in RGB (until you also mask `class 3` shadow in `cloudsen12_all`, which
+falsely masks dark forest/topographic shadow so the unmasked clouds out-vote
+the clear pixels and flip the RGB composite bright white), while the MAD bands
+(`emad`, `smad`) are heavily contaminated across every variant.
+
+- `fiji_gao_cloudsen12_nospec.png`: removing `opening(3)` + adding `scl==1`
+  worsened the ridge artifacts (`p95 EMAD = 2212`).
+- `fiji_gao_cloudsen12_thin.png`: adding thin cloud (class 2) improved EMAD
+  slightly (`p95 = 1662`), still nearly 3× worse than `new`.
+- `fiji_gao_cloudsen12_all.png`: adding shadow (class 3) flipped large parts of
+  the ridge to bright white (`p95 EMAD = 4595`).
+
+*(Note: `compare_masks.py` downsamples `fiji_gao` to ~25–30 m rather than
+`cloudsen12l2a`'s native 10 m training resolution, which may contribute to its
+under-detection of clouds on this chip. Inference itself took ~58 s on CPU for
+71 scenes, plus ~220 s to load all 12 bands from S3.)*
 
 ## Conclusion
 
 `new` (combined SCL medium+high classes, `opening(3)->closing(3)->dilation(3)`
-morphology, saturated/defective unmorphed) remains the most practical overall
-winner: clean, free of sharp color-speckle artifacts, and fast/cheap to run
-at Pacific scale. `cloudsen12l2a` (thick cloud only) is easily the strongest
-ML alternative tested — far outperforming OmniCloudMask and reducing the
-diffuse ridge haze seen in `new` — though it leaves a few localized
-thin-cloud/saturated speckle artifacts and carries a substantial per-scene
-inference cost (and 12-band I/O overhead).
+morphology, saturated/defective unmorphed) remains the clear winner — not only
+in RGB cleanliness and compute cost, but **decisively in MAD quality** (`p95
+EMAD = 577` vs `1662–4595` for `cloudsen12l2a`) while doubling the clear
+observation count of `old` (`20.8` vs `10.3`). This trial also demonstrates why
+inspecting `count` and `emad`/`smad` alongside RGB is essential: a geometric
+median RGB can look clean while hiding severe cloud contamination in the MADs.
 
 Ideas not pursued, for a future trial:
 - **Elevation-dependent masking** — this region's residual contamination is
