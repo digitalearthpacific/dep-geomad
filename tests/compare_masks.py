@@ -34,9 +34,16 @@ agree, morphology applied to the intersection afterwards. Never masks more
 than the more generous of the two, trading missed-cloud risk for keeping
 more observations per pixel.
 
+CloudSEN12 (candidate): cloud detection via `cloudsen12_models`'s
+`cloudsen12l2a` model (UNet-MobileNetV2 trained on all 12 Sentinel-2 L2A
+bands). Run per-timestep on `(12, H, W)` reflectance (`DN / 10_000`); only
+thick cloud (class 1) is masked, cleaned up with the same 3,3,3 morphology
+as "new".
+
 Usage:
     python tests/compare_masks.py
     python tests/compare_masks.py --region fiji_gao --region fiji_suva
+    python tests/compare_masks.py --region fiji_gao --masker cloudsen12 --datetime 2025
     python tests/compare_masks.py --overwrite
 """
 
@@ -73,6 +80,24 @@ CLOUD_HIGH_PROBABILITY = 9
 # Extra bands only needed to feed a masker, dropped again before the geomedian.
 AUX_BANDS = ("scl", "nir08")
 
+# Exact 12-band Sentinel-2 L2A order expected by cloudsen12l2a (B01..B12, no B10).
+CLOUDSEN12_BANDS = (
+    "coastal",
+    "blue",
+    "green",
+    "red",
+    "rededge1",
+    "rededge2",
+    "rededge3",
+    "nir",
+    "nir08",
+    "nir09",
+    "swir16",
+    "swir22",
+)
+CLOUDSEN12_WEIGHTS_DIR = "tests/weights/cloudsen12_models"
+_CLOUDSEN12_MODEL = None
+
 
 def _scl_medium_high(xr):
     """Raw, pre-morphology SCL medium+high cloud probability classes."""
@@ -103,6 +128,41 @@ def mask_clouds_omni(xr):
     same opening(3)/closing(3)/dilation(3) morphology as "new"."""
     loaded = xr.compute()
     cloud = mask_cleanup(_omni_thick_cloud(loaded), NEW_FILTERS)
+    return erase_bad(loaded, cloud)
+
+
+def _get_cloudsen12_model():
+    """Lazy-load and cache the cloudsen12l2a model."""
+    global _CLOUDSEN12_MODEL
+    if _CLOUDSEN12_MODEL is None:
+        from cloudsen12_models import cloudsen12
+
+        _CLOUDSEN12_MODEL = cloudsen12.load_model_by_name(
+            name="cloudsen12l2a",
+            weights_folder=CLOUDSEN12_WEIGHTS_DIR,
+        )
+    return _CLOUDSEN12_MODEL
+
+
+def _cloudsen12_thick_cloud(loaded):
+    """Raw, pre-morphology cloudsen12l2a thick-cloud (class 1) detection.
+    Takes an already-`.compute()`d Dataset containing all 12 S2 L2A bands."""
+    model = _get_cloudsen12_model()
+    band_arrays = [loaded[b].values for b in CLOUDSEN12_BANDS]
+    n_times, height, width = band_arrays[0].shape
+    mask = np.zeros((n_times, height, width), dtype=bool)
+    for t in range(n_times):
+        img = np.stack([b[t] for b in band_arrays], axis=0).astype("float32") / 10_000.0
+        pred = model.predict(img)
+        mask[t] = pred == 1
+    return loaded["red"].copy(data=mask)
+
+
+def mask_clouds_cloudsen12(xr):
+    """CloudSEN12 L2A model, thick cloud only (class 1), cleaned up with the
+    same opening(3)/closing(3)/dilation(3) morphology as "new"."""
+    loaded = xr.compute()
+    cloud = mask_cleanup(_cloudsen12_thick_cloud(loaded), NEW_FILTERS)
     return erase_bad(loaded, cloud)
 
 
@@ -200,6 +260,9 @@ def main(
     region: Annotated[
         list[str] | None, typer.Option(help="Filter to region name(s). May repeat.")
     ] = None,
+    masker: Annotated[
+        list[str] | None, typer.Option(help="Filter to masker name(s). May repeat.")
+    ] = None,
     min_timesteps: Annotated[int, typer.Option()] = 5,
     overwrite: Annotated[
         bool,
@@ -221,7 +284,15 @@ def main(
         "omni": mask_clouds_omni,
         "tmask": mask_clouds_tmask,
         "and": mask_clouds_ensemble_and,
+        "cloudsen12": mask_clouds_cloudsen12,
     }
+    if masker:
+        unknown = set(masker) - set(maskers)
+        if unknown:
+            raise typer.BadParameter(f"Unknown masker(s): {', '.join(sorted(unknown))}")
+        maskers = {k: v for k, v in maskers.items() if k in masker}
+
+    rgb_bands = ("red", "green", "blue")
 
     for _, row in gdf.iterrows():
         name = row["name"]
@@ -243,8 +314,12 @@ def main(
             print(f"[{name}] only {len(items)} scenes (<{min_timesteps}), skipping")
             continue
 
+        load_bands = list(dict.fromkeys(["scl", *rgb_bands, *AUX_BANDS[1:]]))
+        if "cloudsen12" in pending:
+            load_bands = list(dict.fromkeys([*load_bands, *CLOUDSEN12_BANDS]))
+
         data = OdcLoader(
-            bands=["scl", "red", "green", "blue", *AUX_BANDS[1:]],
+            bands=load_bands,
             chunks=dict(time=1, x=1024, y=1024),
             groupby="solar_day",
             fail_on_error=False,
@@ -253,7 +328,8 @@ def main(
 
         for tag, out_path in pending.items():
             masked = maskers[tag](data)
-            masked = masked.drop_vars([v for v in AUX_BANDS if v in masked.data_vars])
+            drop = [v for v in masked.data_vars if v not in rgb_bands]
+            masked = masked.drop_vars(drop)
             geomad = geomedian_with_mads(
                 masked, work_chunks=(1000, 1000), num_threads=4, maxiters=100
             ).compute()
