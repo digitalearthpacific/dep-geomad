@@ -1,4 +1,5 @@
 from logging import Logger, getLogger
+import time
 
 import dask
 import numpy as np
@@ -8,6 +9,7 @@ from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.loaders import OdcLoader
 from dep_tools.processors import Processor
 from odc.algo import erase_bad, mask_cleanup
+import xarray
 from xarray import DataArray, Dataset
 
 # ESA adds 1000 to Sentinel-2 L2A reflectance from processing baseline 04.00
@@ -137,10 +139,47 @@ class Sentinel2Loader(OdcLoader):
         return merge_by_solar_day(super().load(other_items, areas), fixed, longitude)
 
 
-def mask_clouds(xr: Dataset, mask_filters: dict) -> Dataset:
-    """Mask nodata and configured SCL classes (with optional morphological
-    cleanup) from `xr`."""
-    scl = xr["scl"]
+def _mask_halo_pixels(mask_filters: dict) -> int:
+    """Compute the spatial halo radius (in pixels) needed around a sub-tile seam
+    so morphological cleanup matches full-tile masking bit-for-bit."""
+    max_radius = 0
+    for ops in mask_filters.values():
+        radius = 0
+        for op, r in ops:
+            if op in ("opening", "closing"):
+                radius += 2 * int(r)
+            else:
+                radius += int(r)
+        if radius > max_radius:
+            max_radius = radius
+    return max_radius
+
+
+def _subtile_slices(ds: Dataset, dim: str, n: int) -> list[slice]:
+    """Partition `dim` into up to `n` contiguous slices aligned to Dask chunks."""
+    size = ds.sizes[dim]
+    if n <= 1 or size == 0:
+        return [slice(0, size)]
+
+    if ds.chunks and dim in ds.chunks:
+        chunk_sizes = ds.chunks[dim]
+        if len(chunk_sizes) <= 1:
+            return [slice(0, size)]
+        groups = np.array_split(chunk_sizes, min(n, len(chunk_sizes)))
+        slices: list[slice] = []
+        pos = 0
+        for grp in groups:
+            step = int(np.sum(grp))
+            slices.append(slice(pos, pos + step))
+            pos += step
+        return slices
+
+    groups = np.array_split(np.arange(size), min(n, size))
+    return [slice(int(g[0]), int(g[-1]) + 1) for g in groups if len(g) > 0]
+
+
+def build_cloud_mask(scl: DataArray, mask_filters: dict) -> DataArray:
+    """Build a boolean cloud/nodata mask from an SCL DataArray."""
     mask = scl == 0
 
     for label, ops in mask_filters.items():
@@ -150,7 +189,13 @@ def mask_clouds(xr: Dataset, mask_filters: dict) -> Dataset:
             to_mask = scl == SCL_VALUES[label]
         mask = mask | (mask_cleanup(to_mask, ops) if ops else to_mask)
 
-    return erase_bad(xr, mask)
+    return mask
+
+
+def mask_clouds(xr: Dataset, mask_filters: dict) -> Dataset:
+    """Mask nodata and configured SCL classes (with optional morphological
+    cleanup) from `xr`."""
+    return erase_bad(xr, build_cloud_mask(xr["scl"], mask_filters))
 
 
 def _as_uint16_band(
@@ -241,6 +286,8 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
         self,
         drop_vars: list[str] | None = None,
         mask_filters: dict | None = None,
+        subtiles: int | tuple[int, int] = (1, 1),
+        log: Logger | None = None,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -252,24 +299,10 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
             if mask_filters is not None
             else dict(DEFAULT_S2_MASK_FILTERS)
         )
+        self.subtiles = (subtiles, subtiles) if isinstance(subtiles, int) else subtiles
+        self._log = log or getLogger(__name__)
 
-    def process(self, xr: Dataset) -> Dataset:
-        if xr.time.size < self.min_timesteps:
-            raise EmptyCollectionError(
-                f"{xr.time.size} is less than {self.min_timesteps} timesteps"
-            )
-
-        # Count valid (non-nodata) observations per pixel before cloud masking,
-        # evaluated in the same compute pass as the geomedian so `scl` is only
-        # read once.
-        total_count = (xr["scl"] != 0).sum(dim="time", dtype="uint16")
-
-        xr = mask_clouds(xr, mask_filters=self.mask_filters)
-        xr = self._prepare_input(xr)
-
-        geomad_lazy = geomedian_with_mads(xr, **self.geomad_options)
-        geomad, total_count = dask.compute(geomad_lazy, total_count)
-
+    def _finalize_counts(self, geomad: Dataset, total_count: DataArray) -> Dataset:
         geomad["clear_fraction"] = _compute_clear_fraction(geomad["count"], total_count)
 
         # Mark pixels with no source observations (total_count == 0) as nodata
@@ -281,6 +314,109 @@ class GeoMADSentinel2Processor(GeoMADProcessor):
             geomad["count"], count_vals, nodata=COUNT_NODATA
         )
         return geomad
+
+    def process(self, xr: Dataset) -> Dataset:
+        if xr.time.size < self.min_timesteps:
+            raise EmptyCollectionError(
+                f"{xr.time.size} is less than {self.min_timesteps} timesteps"
+            )
+
+        ny_sub, nx_sub = self.subtiles
+        y_slices = _subtile_slices(xr, "y", ny_sub)
+        x_slices = _subtile_slices(xr, "x", nx_sub)
+
+        if len(y_slices) == 1 and len(x_slices) == 1:
+            # Count valid (non-nodata) observations per pixel before cloud
+            # masking, evaluated in the same compute pass so `scl` is read once.
+            total_count = (xr["scl"] != 0).sum(dim="time", dtype="uint16")
+            xr = mask_clouds(xr, mask_filters=self.mask_filters)
+            xr = self._prepare_input(xr)
+            geomad_lazy = geomedian_with_mads(xr, **self.geomad_options)
+            geomad, total_count = dask.compute(geomad_lazy, total_count)
+            return self._finalize_counts(geomad, total_count)
+
+        halo = _mask_halo_pixels(self.mask_filters)
+        height, width = xr.sizes["y"], xr.sizes["x"]
+        n_total = len(y_slices) * len(x_slices)
+        spectral_vars = [v for v in xr.data_vars if v not in self.drop_vars]
+        is_chunked = bool(xr.chunks)
+
+        geomad_grid: list[list[Dataset]] = []
+        count_grid: list[list[DataArray]] = []
+        idx = 0
+
+        for y_slice in y_slices:
+            geomad_row: list[Dataset] = []
+            count_row: list[DataArray] = []
+            y0, y1 = y_slice.start, y_slice.stop
+            y0_pad = max(0, y0 - halo)
+            y1_pad = min(height, y1 + halo)
+
+            for x_slice in x_slices:
+                idx += 1
+                t0 = time.perf_counter()
+                x0, x1 = x_slice.start, x_slice.stop
+                x0_pad = max(0, x0 - halo)
+                x1_pad = min(width, x1 + halo)
+
+                # Pad ONLY `scl` (1 uint8 band) and rechunk spatially to a single
+                # chunk so `mask_cleanup`'s map_overlap never hits small halo chunks.
+                scl_padded = xr["scl"].isel(
+                    y=slice(y0_pad, y1_pad), x=slice(x0_pad, x1_pad)
+                )
+                if is_chunked:
+                    scl_padded = scl_padded.chunk({"y": -1, "x": -1})
+
+                crop_y = slice(y0 - y0_pad, y1 - y0_pad)
+                crop_x = slice(x0 - x0_pad, x1 - x0_pad)
+
+                total_count_sub = (scl_padded.isel(y=crop_y, x=crop_x) != 0).sum(
+                    dim="time", dtype="uint16"
+                )
+                mask_sub = build_cloud_mask(scl_padded, self.mask_filters).isel(
+                    y=crop_y, x=crop_x
+                )
+
+                # Slice spectral bands unpadded on exact chunk boundaries.
+                bands_sub = xr[spectral_vars].isel(y=y_slice, x=x_slice)
+                if is_chunked and bands_sub.chunks:
+                    mask_sub = mask_sub.chunk(
+                        {"y": bands_sub.chunks["y"], "x": bands_sub.chunks["x"]}
+                    )
+
+                masked_sub = erase_bad(bands_sub, mask_sub)
+                geomad_lazy = geomedian_with_mads(masked_sub, **self.geomad_options)
+                geomad_sub, total_count_sub = dask.compute(geomad_lazy, total_count_sub)
+                self._log.info(
+                    f"Sub-tile {idx}/{n_total} (y={y0}:{y1}, x={x0}:{x1}) "
+                    f"complete in {time.perf_counter() - t0:.1f}s"
+                )
+                geomad_row.append(geomad_sub)
+                count_row.append(total_count_sub)
+
+            geomad_grid.append(geomad_row)
+            count_grid.append(count_row)
+
+        concat_kwargs = dict(
+            coords="minimal",
+            compat="override",
+            combine_attrs="override",
+        )
+        geomad = xarray.concat(
+            [
+                xarray.concat(row, dim="x", data_vars="minimal", **concat_kwargs)
+                for row in geomad_grid
+            ],
+            dim="y",
+            data_vars="minimal",
+            **concat_kwargs,
+        )
+        total_count = xarray.concat(
+            [xarray.concat(row, dim="x", **concat_kwargs) for row in count_grid],
+            dim="y",
+            **concat_kwargs,
+        )
+        return self._finalize_counts(geomad, total_count)
 
 
 class GeoMADSentinel1Processor(GeoMADProcessor):
