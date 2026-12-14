@@ -21,12 +21,14 @@ is masked, cleaned up with the same 3,3,3 morphology as "new".
 (s2cloudless was also tried and dropped -- it needs a real B10/cirrus band,
 which L2A doesn't have, and zero-filling it badly under-detects cloud.)
 
-Tmask (candidate): a simplified version of Zhu & Woodcock's (2014) Tmask --
-multi-temporal robust-outlier detection instead of per-scene classification.
-Flags an observation as cloud when it's anomalously bright (blue and green)
-relative to that pixel's own median/MAD across the whole time series. Tried
-and found to plateau well short of the SCL-based configs on a heavily
-cloudy test region -- see conversation, kept for reference.
+Tmask (candidate): vectorized Zhu & Woodcock (2014) harmonic Tmask using
+asymmetric IRLS (iteratively reweighted least squares) on a 3-term seasonal
+harmonic (mean + annual sin/cos) per pixel across `blue`, `green`, and
+`swir16`. Because clouds are one-sided positive outliers, asymmetric IRLS
+converges on each pixel's true clear-sky seasonal baseline even when 75-85%
+of scenes are cloudy, and thresholding the physical reflectance residual
+(`green - green_hat > 400 DN`, etc.) avoids the cloud-contaminated MAD
+blowup while staying self-referencing for bright beaches/roofs.
 
 And (candidate): intersection ensemble of the raw SCL medium+high classes
 and OmniCloudMask's raw thick-cloud detection -- only masked where BOTH
@@ -34,9 +36,16 @@ agree, morphology applied to the intersection afterwards. Never masks more
 than the more generous of the two, trading missed-cloud risk for keeping
 more observations per pixel.
 
+CloudSEN12 (candidate): cloud detection via `cloudsen12_models`'s
+`cloudsen12l2a` model (UNet-MobileNetV2 trained on all 12 Sentinel-2 L2A
+bands). Run per-timestep on `(12, H, W)` reflectance (`DN / 10_000`); only
+thick cloud (class 1) is masked, cleaned up with the same 3,3,3 morphology
+as "new".
+
 Usage:
     python tests/compare_masks.py
     python tests/compare_masks.py --region fiji_gao --region fiji_suva
+    python tests/compare_masks.py --region fiji_gao --masker cloudsen12 --datetime 2025
     python tests/compare_masks.py --overwrite
 """
 
@@ -71,7 +80,25 @@ CLOUD_MEDIUM_PROBABILITY = 8
 CLOUD_HIGH_PROBABILITY = 9
 
 # Extra bands only needed to feed a masker, dropped again before the geomedian.
-AUX_BANDS = ("scl", "nir08")
+AUX_BANDS = ("scl", "nir08", "swir16")
+
+# Exact 12-band Sentinel-2 L2A order expected by cloudsen12l2a (B01..B12, no B10).
+CLOUDSEN12_BANDS = (
+    "coastal",
+    "blue",
+    "green",
+    "red",
+    "rededge1",
+    "rededge2",
+    "rededge3",
+    "nir",
+    "nir08",
+    "nir09",
+    "swir16",
+    "swir22",
+)
+CLOUDSEN12_WEIGHTS_DIR = "tests/weights/cloudsen12_models"
+_CLOUDSEN12_MODEL = None
 
 
 def _scl_medium_high(xr):
@@ -106,6 +133,41 @@ def mask_clouds_omni(xr):
     return erase_bad(loaded, cloud)
 
 
+def _get_cloudsen12_model():
+    """Lazy-load and cache the cloudsen12l2a model."""
+    global _CLOUDSEN12_MODEL
+    if _CLOUDSEN12_MODEL is None:
+        from cloudsen12_models import cloudsen12
+
+        _CLOUDSEN12_MODEL = cloudsen12.load_model_by_name(
+            name="cloudsen12l2a",
+            weights_folder=CLOUDSEN12_WEIGHTS_DIR,
+        )
+    return _CLOUDSEN12_MODEL
+
+
+def _cloudsen12_thick_cloud(loaded):
+    """Raw, pre-morphology cloudsen12l2a thick-cloud (class 1) detection.
+    Takes an already-`.compute()`d Dataset containing all 12 S2 L2A bands."""
+    model = _get_cloudsen12_model()
+    band_arrays = [loaded[b].values for b in CLOUDSEN12_BANDS]
+    n_times, height, width = band_arrays[0].shape
+    mask = np.zeros((n_times, height, width), dtype=bool)
+    for t in range(n_times):
+        img = np.stack([b[t] for b in band_arrays], axis=0).astype("float32") / 10_000.0
+        pred = model.predict(img)
+        mask[t] = pred == 1
+    return loaded["red"].copy(data=mask)
+
+
+def mask_clouds_cloudsen12(xr):
+    """CloudSEN12 L2A model, thick cloud only (class 1), cleaned up with the
+    same opening(3)/closing(3)/dilation(3) morphology as "new"."""
+    loaded = xr.compute()
+    cloud = mask_cleanup(_cloudsen12_thick_cloud(loaded), NEW_FILTERS)
+    return erase_bad(loaded, cloud)
+
+
 def mask_clouds_ensemble_and(xr):
     """Cloud only where the raw SCL medium+high classes AND OmniCloudMask's
     raw thick-cloud detection agree -- an intersection of the two RAW masks,
@@ -119,56 +181,138 @@ def mask_clouds_ensemble_and(xr):
     return erase_bad(loaded, cloud)
 
 
+def _irls_harmonic_baseline(
+    values: np.ndarray,
+    doy: np.ndarray,
+    valid: np.ndarray,
+    seed_mask: np.ndarray,
+    pos_scale: float = 150.0,
+    neg_scale: float = 300.0,
+    n_iters: int = 5,
+    ridge: float = 1e-3,
+) -> np.ndarray:
+    """Fit a per-pixel 3-term annual harmonic (1, cos, sin) via asymmetric IRLS.
+
+    Clouds are one-sided positive outliers in visible/SWIR reflectance, so
+    positive residuals are aggressively down-weighted (Tukey-like) while
+    moderate negative residuals retain higher weight. Vectorized over all
+    (H*W) pixels using batched 3x3 normal equations.
+    """
+    n_times, height, width = values.shape
+    y = values.astype("float32").reshape(n_times, -1)  # (T, N)
+    v = valid.reshape(n_times, -1)  # (T, N)
+    w = (seed_mask.reshape(n_times, -1) & v).astype("float32")  # (T, N)
+
+    # Fall back to all valid pixels where seed_mask has < 3 observations
+    too_few = w.sum(axis=0) < 3
+    if too_few.any():
+        w[:, too_few] = v[:, too_few].astype("float32")
+
+    omega = 2.0 * np.pi * doy.astype("float32") / 365.25
+    X = np.stack([np.ones_like(omega), np.cos(omega), np.sin(omega)], axis=1)  # (T, 3)
+
+    # Precompute outer products X[t, i] * X[t, j] for fast batched XtWX: (T, 3, 3)
+    XX = X[:, :, None] * X[:, None, :]
+    eye = np.eye(3, dtype="float32") * ridge
+    n_px = y.shape[1]
+    beta = np.zeros((3, n_px), dtype="float32")
+    pred = np.zeros_like(y)
+
+    # Process in pixel chunks to keep peak memory small
+    chunk = 100_000
+    for start in range(0, n_px, chunk):
+        end = min(start + chunk, n_px)
+        yc = y[:, start:end]
+        vc = v[:, start:end]
+        wc = w[:, start:end]
+        m = end - start
+
+        for _ in range(n_iters):
+            # A: (m, 3, 3) = sum_t wc[t, n] * XX[t, i, j]
+            A = np.einsum("tn,tij->nij", wc, XX, optimize=True) + eye
+            # b: (m, 3) = sum_t wc[t, n] * yc[t, n] * X[t, i]
+            b = np.einsum("tn,ti->ni", wc * yc, X, optimize=True)
+            coef = np.linalg.solve(A, b[:, :, None])[:, :, 0]  # (m, 3)
+            yhat = X @ coef.T  # (T, m)
+
+            resid = yc - yhat
+            # Asymmetric robust weights: squash positive (cloud) residuals hard
+            pos_u = np.maximum(resid, 0.0) / pos_scale
+            neg_u = np.maximum(-resid, 0.0) / neg_scale
+            w_pos = 1.0 / (1.0 + pos_u * pos_u * pos_u * pos_u)
+            w_neg = 1.0 / (1.0 + neg_u * neg_u)
+            wc = np.where(vc, np.where(resid >= 0.0, w_pos, w_neg), 0.0).astype(
+                "float32"
+            )
+            # Keep at least small weight on darkest valid pixels if all collapsed
+            collapsed = wc.sum(axis=0) < 1e-3
+            if collapsed.any():
+                wc[:, collapsed] = vc[:, collapsed].astype("float32")
+
+        beta[:, start:end] = coef.T
+        pred[:, start:end] = X @ coef.T
+
+    return pred.reshape(n_times, height, width)
+
+
 def mask_clouds_tmask(
     xr,
-    pass1_thresh: float = 1.0,
-    pass2_thresh: float = 2.0,
-    nir_thresh: tuple[float, float] = (0.8, 1.5),
-    clear_percentile: float = 20.0,
+    green_thresh: float = 400.0,
+    blue_thresh: float = 350.0,
+    swir_thresh: float = 300.0,
+    seed_percentile: float = 20.0,
 ):
-    """Multi-temporal robust-outlier cloud mask, inspired by Zhu & Woodcock's
-    (2014) Tmask. Rather than classifying each scene independently, flags an
-    observation as cloud when it's anomalously bright relative to that SAME
-    pixel's own robust distribution across the whole time series --
-    self-referencing, so it isn't fooled by permanently bright surfaces
-    (sand, coral, roofs) the way single-scene brightness thresholds are.
+    """Vectorized Zhu & Woodcock (2014) harmonic Tmask with asymmetric IRLS.
 
-    Uses a low percentile (not the median) as the "clear" reference: cloud
-    only ever brightens a pixel relative to its true clear-sky value, never
-    darkens it, so the lower tail of the distribution stays a reasonable
-    clear-sky proxy even when most observations at a pixel are cloudy.
-
-    Two passes per band: the first pass's own outliers are excluded before
-    re-estimating the reference/spread, since with a high cloud fraction
-    (e.g. wet-season Fiji, where well under a quarter of scenes are clear)
-    a single pass' "robust" stats are themselves cloud-contaminated. Flags
-    a pixel as cloud if it's a two-pass outlier in any 2 of {blue, green,
-    nir08} -- ceiling of this approach: still detects far less cloud than
-    the SCL-based configs (see conversation), needs a real harmonic-
-    regression Tmask to close that gap.
+    1. Seeds each pixel's initial clear set using the lowest `seed_percentile`
+       of valid `blue + green` observations (brightness in visible bands is
+       monotonically increased by cloud, avoiding cloud-contaminated MADs).
+    2. Fits a 3-term seasonal harmonic (mean + annual sin/cos) per pixel via
+       asymmetric IRLS on `blue`, `green`, and `swir16` so clouds have near-zero
+       leverage even when 75-85% of dates are cloudy.
+    3. Flags cloud where `green - green_hat > green_thresh` (0.04 reflectance,
+       matching Zhu & Woodcock 2014) OR both `blue` and `swir16` exceed their
+       seasonal clear baselines, then applies `NEW_FILTERS` and `scl == 1`.
     """
     loaded = xr.compute()
+    doy = loaded.time.dt.dayofyear.values
 
-    def is_outlier(da, thresh1, thresh2):
-        v = da.values  # uint16, no copy
-        vf = np.where(v == 0, np.nan, v).astype("float32")  # transient
-        ref = np.nanpercentile(vf, clear_percentile, axis=0, keepdims=True)
-        mad = np.nanmedian(np.abs(vf - ref), axis=0, keepdims=True) * 1.4826
-        mad = np.where(mad == 0, 1.0, mad)
-        pass1 = (vf - ref) / mad > thresh1
-        vf2 = np.where(pass1, np.nan, vf)
-        ref2 = np.nanpercentile(vf2, clear_percentile, axis=0, keepdims=True)
-        mad2 = np.nanmedian(np.abs(vf2 - ref2), axis=0, keepdims=True) * 1.4826
-        del vf, vf2
-        mad2 = np.where(mad2 == 0, 1.0, mad2)
-        z2 = (v.astype("float32") - ref2) / mad2
-        return z2 > thresh2
+    blue = loaded["blue"].values
+    green = loaded["green"].values
+    swir = loaded["swir16"].values
+    valid = (blue > 0) & (green > 0) & (swir > 0)
 
-    blue = is_outlier(loaded["blue"], pass1_thresh, pass2_thresh)
-    green = is_outlier(loaded["green"], pass1_thresh, pass2_thresh)
-    nir = is_outlier(loaded["nir08"], *nir_thresh)
-    cloud = (blue & green) | (blue & nir) | (green & nir)
+    # Initial clear-sky seed: darkest `seed_percentile` of visible brightness
+    vis = np.where(valid, blue.astype("float32") + green.astype("float32"), np.nan)
+    # Guard against all-NaN pixels
+    has_any = np.any(valid, axis=0)
+    vis_thresh = np.full((1, *vis.shape[1:]), np.inf, dtype="float32")
+    if has_any.any():
+        vis_thresh[0, has_any] = np.nanpercentile(
+            vis[:, has_any], seed_percentile, axis=0
+        )
+    seed_mask = valid & (vis <= vis_thresh)
+
+    blue_hat = _irls_harmonic_baseline(
+        blue, doy, valid, seed_mask, pos_scale=120.0, neg_scale=300.0
+    )
+    green_hat = _irls_harmonic_baseline(
+        green, doy, valid, seed_mask, pos_scale=150.0, neg_scale=350.0
+    )
+    swir_hat = _irls_harmonic_baseline(
+        swir, doy, valid, seed_mask, pos_scale=200.0, neg_scale=400.0
+    )
+
+    r_blue = blue.astype("float32") - blue_hat
+    r_green = green.astype("float32") - green_hat
+    r_swir = swir.astype("float32") - swir_hat
+
+    cloud = valid & (
+        (r_green > green_thresh) | ((r_blue > blue_thresh) & (r_swir > swir_thresh))
+    )
     mask_da = mask_cleanup(loaded["red"].copy(data=cloud), NEW_FILTERS)
+    if "scl" in loaded.data_vars:
+        mask_da = mask_da | (loaded["scl"] == SATURATED_OR_DEFECTIVE)
     return erase_bad(loaded, mask_da)
 
 
@@ -200,6 +344,9 @@ def main(
     region: Annotated[
         list[str] | None, typer.Option(help="Filter to region name(s). May repeat.")
     ] = None,
+    masker: Annotated[
+        list[str] | None, typer.Option(help="Filter to masker name(s). May repeat.")
+    ] = None,
     min_timesteps: Annotated[int, typer.Option()] = 5,
     overwrite: Annotated[
         bool,
@@ -221,7 +368,15 @@ def main(
         "omni": mask_clouds_omni,
         "tmask": mask_clouds_tmask,
         "and": mask_clouds_ensemble_and,
+        "cloudsen12": mask_clouds_cloudsen12,
     }
+    if masker:
+        unknown = set(masker) - set(maskers)
+        if unknown:
+            raise typer.BadParameter(f"Unknown masker(s): {', '.join(sorted(unknown))}")
+        maskers = {k: v for k, v in maskers.items() if k in masker}
+
+    rgb_bands = ("red", "green", "blue")
 
     for _, row in gdf.iterrows():
         name = row["name"]
@@ -243,8 +398,12 @@ def main(
             print(f"[{name}] only {len(items)} scenes (<{min_timesteps}), skipping")
             continue
 
+        load_bands = list(dict.fromkeys(["scl", *rgb_bands, *AUX_BANDS[1:]]))
+        if "cloudsen12" in pending:
+            load_bands = list(dict.fromkeys([*load_bands, *CLOUDSEN12_BANDS]))
+
         data = OdcLoader(
-            bands=["scl", "red", "green", "blue", *AUX_BANDS[1:]],
+            bands=load_bands,
             chunks=dict(time=1, x=1024, y=1024),
             groupby="solar_day",
             fail_on_error=False,
@@ -253,7 +412,8 @@ def main(
 
         for tag, out_path in pending.items():
             masked = maskers[tag](data)
-            masked = masked.drop_vars([v for v in AUX_BANDS if v in masked.data_vars])
+            drop = [v for v in masked.data_vars if v not in rgb_bands]
+            masked = masked.drop_vars(drop)
             geomad = geomedian_with_mads(
                 masked, work_chunks=(1000, 1000), num_threads=4, maxiters=100
             ).compute()
