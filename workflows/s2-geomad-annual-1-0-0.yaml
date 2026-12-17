@@ -1,0 +1,207 @@
+# Reference Argo Workflow for Digital Earth Pacific Sentinel-2 GeoMAD 1.0.0.
+#
+# Mirrors the DEP production workflow (`dep-flux/workflows/prod/once/s2-geomad-annual-1-0-0.yaml`).
+# Adapt cluster-specific fields (`serviceAccountName`, `bucket`, `nodeSelector`,
+# `tolerations`, and Karpenter `affinity` labels) for your own Kubernetes cluster.
+kind: Workflow
+metadata:
+  generateName: sentinel-2-geomad-
+  namespace: argo
+spec:
+  entrypoint: workflow-entrypoint
+  onExit: exit-handler # Runs when the workflow ends, however it ends
+  serviceAccountName: open-data-bucket-writer
+  podGC:
+    strategy: OnPodSuccess # Delete successful pods as they finish, keep failed ones
+  ttlStrategy:
+    secondsAfterSuccess: 300
+    secondsAfterFailure: 21600 # Keep failed workflows for 6 hours
+  parallelism: 60
+  podMetadata:
+    labels:
+      app: s2-geomad
+    annotations:
+      karpenter.sh/do-not-disrupt: "true"
+  nodeSelector:
+    dep/workload: "data-processing"
+    karpenter.sh/capacity-type: "spot"
+  tolerations:
+    - key: "dep/workload"
+      operator: "Equal"
+      value: "data-processing"
+      effect: "NoSchedule"
+  # S3 hostnames have 4 dots (< default ndots:5), causing 4 wasted search-domain
+  # lookups per request and overloading CoreDNS/VPC DNS. ndots:2 resolves them first try.
+  dnsConfig:
+    options:
+      - name: ndots
+        value: "2"
+  arguments:
+    parameters:
+      - name: version
+        value: "1.0.0" # The version of the data product being made
+      - name: image-tag
+        value: "1.0.0" # The dep-geomad Docker image and code version
+      - name: bucket
+        value: "dep-public-data" # The bucket to store the data
+      - name: overwrite
+        value: "--no-overwrite" # Can be "--overwrite" or "--no-overwrite"
+      - name: tiles
+        value: "" # Semicolon-separated tile IDs (e.g. "063_020;065_020" or "63,20;65,20"), leave empty for regional/all processing
+      - name: regions
+        value: "ALL" # Comma separated list "FJI,TON,VUT" or 'ALL'
+      - name: years
+        value: "2025" # One year "2022", or a period "2020-2021"
+      - name: frequency
+        value: "annual" # "annual" (P1Y), "semiannual" (P6M), "quarterly" (P3M), or "monthly" (P1M)
+      - name: limit
+        value: "9999" # The max number of items to process
+      - name: create-stac-geoparquet
+        value: "true" # "true" or "false": at the end, write every STAC Item in this version's folder to one stac-geoparquet file
+
+  templates:
+    - name: workflow-entrypoint
+      dag:
+        tasks:
+          - name: generate-ids
+            template: generate
+
+          - name: process-id
+            depends: generate-ids.Succeeded
+            template: process
+            arguments:
+              parameters:
+                - name: tile-id
+                  value: "{{ item.tile-id }}"
+                - name: dt-period
+                  value: "{{ item.dt-period }}"
+            withParam: "{{ tasks.generate-ids.outputs.result }}"
+
+    - name: generate
+      retryStrategy:
+        limit: "2"
+      container:
+        image: "ghcr.io/digitalearthpacific/dep-geomad:{{ workflow.parameters.image-tag }}"
+        imagePullPolicy: IfNotPresent
+        resources:
+          requests:
+            memory: 16Gi
+            cpu: 4
+          limits:
+            cpu: 4
+            memory: 16Gi
+        command: [dep-print-tasks]
+        args:
+          - --years={{ workflow.parameters.years }}
+          - --frequency={{ workflow.parameters.frequency }}
+          - --version={{ workflow.parameters.version }}
+          - --tiles={{ workflow.parameters.tiles }}
+          - --regions={{ workflow.parameters.regions }}
+          - --tile-buffer-kms=300
+          - --limit={{ workflow.parameters.limit }}
+          - --sensor=s2
+          - --dataset-id=geomad
+          - --output-bucket={{ workflow.parameters.bucket }}
+          - "{{ workflow.parameters.overwrite }}"
+          - --check-stac-catalog=https://earth-search.aws.element84.com/v1
+          - --check-stac-collection=sentinel-2-l2a
+
+    - name: process
+      retryStrategy:
+        retryPolicy: "Always"
+        limit: "2"
+      # 100Gi fits m*.8xlarge (128 GiB) / r*.4xlarge (128 GiB) or 2 per m*.16xlarge / r*.8xlarge
+      # (with 3x3 sub-tiling + datacube-compute 0.2.0, dense Fiji tiles peak at ~73 GiB).
+      # Only a retry following an OOMKill (exit code 137) doubles to 200Gi.
+      podSpecPatch: |
+        containers:
+          - name: main
+            resources:
+              requests:
+                memory: "{{=sprig.int(retries) > 0 && lastRetry.exitCode == '137' ? 200 : 100}}Gi"
+              limits:
+                memory: "{{=sprig.int(retries) > 0 && lastRetry.exitCode == '137' ? 200 : 100}}Gi"
+      # General-purpose (m, 4 GiB/core) and memory-optimised (r, 8 GiB/core) Spot instances,
+      # capped at <=64 vCPU so a single Spot interruption only affects 1-2 tiles (not 12 on a
+      # 48xlarge) and avoids burst image-pull QPS throttling. 15 CPU / 100Gi packs 1 per
+      # m*.8xlarge or r*.4xlarge and 2 per m*.16xlarge or r*.8xlarge, bursting to 30 CPU.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: karpenter.k8s.aws/instance-category
+                    operator: In
+                    values: ["m", "r"]
+                  - key: karpenter.k8s.aws/instance-cpu
+                    operator: In
+                    values: ["16", "32", "48", "64"]
+      inputs:
+        parameters:
+          - name: tile-id
+          - name: dt-period
+      container:
+        image: "ghcr.io/digitalearthpacific/dep-geomad:{{ workflow.parameters.image-tag }}"
+        imagePullPolicy: IfNotPresent
+        resources: # Memory is set by the podSpecPatch above
+          requests:
+            cpu: 15
+          limits:
+            cpu: 30
+        env:
+          # Dask worker memory config: no spilling, pausing or killing. A tile
+          # that doesn't fit OOMs fast and is retried with double the memory.
+          - name: DASK_DISTRIBUTED__WORKER__MEMORY__TARGET
+            value: "False"
+          - name: DASK_DISTRIBUTED__WORKER__MEMORY__SPILL
+            value: "False"
+          - name: DASK_DISTRIBUTED__WORKER__MEMORY__PAUSE
+            value: "False"
+          - name: DASK_DISTRIBUTED__WORKER__MEMORY__TERMINATE
+            value: "False"
+          - name: ARGO_WORKFLOW_NAME
+            value: "{{workflow.name}}"
+        command: [python]
+        args:
+          - src/run_task.py
+          - --tile-id={{ inputs.parameters.tile-id }}
+          - --datetime={{ inputs.parameters.dt-period }}
+          - --base-product=s2
+          - --version={{ workflow.parameters.version }}
+          - --output-bucket={{ workflow.parameters.bucket }}
+          - --scale=0.0001 # Scales the input data to values between 0-1
+          - --offset=0
+          - --memory-limit=0
+          - --n-workers=4
+          - --threads-per-worker=16
+          - --geomad-threads=24
+          - --xy-chunk-size=1600
+          - "{{ workflow.parameters.overwrite }}"
+
+    # Finally: one stac-geoparquet file of every STAC Item written to this
+    # version's folder, e.g. s3://<bucket>/dep_s2_geomad/1-0-0/dep_s2_geomad_1-0-0_items.parquet
+    - name: exit-handler
+      steps:
+        - - name: create-stac-geoparquet
+            template: create-stac-geoparquet
+            when: "{{workflow.parameters.create-stac-geoparquet}} == true"
+
+    - name: create-stac-geoparquet
+      retryStrategy:
+        limit: "1"
+      container:
+        image: "ghcr.io/digitalearthpacific/dep-geomad:{{ workflow.parameters.image-tag }}"
+        imagePullPolicy: IfNotPresent
+        resources:
+          requests:
+            memory: 4Gi
+            cpu: 1
+          limits:
+            memory: 4Gi
+            cpu: 2
+        command: [dep-stac-geoparquet]
+        args:
+          - "s3://{{workflow.parameters.bucket}}/dep_s2_geomad/{{=sprig.replace('.', '-', workflow.parameters.version)}}/"
+          - "s3://{{workflow.parameters.bucket}}/dep_s2_geomad/{{=sprig.replace('.', '-', workflow.parameters.version)}}/dep_s2_geomad_{{=sprig.replace('.', '-', workflow.parameters.version)}}_items.parquet"
+          - --region
+          - us-west-2
